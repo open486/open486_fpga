@@ -1,0 +1,42 @@
+# c2_x87_pc0: QEMU's softfloat misrounds at precision control 24 bits (277 of the 600 results; FDIV, FSQRT,
+# FADD / FSUB / FMUL in the directed rounding modes). Every one of our 600 results matches exact rational arithmetic
+# (tools/lockstep/gen/x87_pc_check.py, 6 Dec 2026). The pairs below are QEMU's differences as compare.py --all lists them.
+# lockstep-accept: eax 80000000 60000000
+# lockstep-accept: eax e0000000 0
+# lockstep-accept: edx 4049ef06 4049ef07
+# lockstep-accept: eax 60000000 80000000
+# lockstep-accept: edx 3f541fc2 3f541fc3
+# lockstep-accept: edx bebbed6e bebbed6f
+# lockstep-accept: eax 0 e0000000
+# lockstep-accept: edx 40248536 40248535
+# lockstep-accept: edx 3fab09a2 3fab09a0
+# lockstep-accept: edx 3f9e6cc5 3f9e6cc8
+# lockstep-accept: edx 3ff048ee 3ff048ef
+# lockstep-accept: edx 40090229 40090228
+# lockstep-accept: edx 40085592 40085591
+# lockstep-accept: edx 3f78501c 3f78501d
+# lockstep-accept: edx beaa3869 beaa3868
+# lockstep-accept: edx 3f9109a5 3f9109a6
+# lockstep-accept: edx 3f15d66d 3f15d66c
+# lockstep-accept: eax c0000000 0
+# lockstep-accept: edx bfcb3e85 bfcb3e86
+# lockstep-accept: edx bebbed6f bebbed6e
+# lockstep-accept: edx 3fab09a2 3fab09a4
+# lockstep-accept: eax 20000000 e0000000
+# lockstep-accept: edx 405a1fc2 405a1fc1
+# lockstep-accept: eax 80000000 40000000
+# lockstep-accept: edx 3fbaf7e3 3fbaf7e4
+# lockstep-accept: edx c056199d c056199c
+# lockstep-accept: edx c049ef07 c049ef06
+# lockstep-accept: edx c083f461 c083f460
+# lockstep-accept: ebx ffbb94c1 ffbb94c2
+# lockstep-accept: edx bfaecd15 bfaecd14
+# lockstep-accept: eax a0000000 60000000
+# lockstep-accept: edx 3fa00059 3fa00058
+# lockstep-accept: eax 40000000 80000000
+# lockstep-accept: edx 3ff864a9 3ff864a8
+# lockstep-accept: edx 4000cb1d 4000cb1e
+# lockstep-accept: edx 3ffbe43d 3ffbe43e
+# lockstep-accept: eax 60000000 a0000000
+# lockstep-accept: edx 402892c3 402892c2
+# lockstep-accept: edx 3fddd964 3fddd963

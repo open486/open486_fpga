@@ -1,0 +1,14 @@
+fld m32
+fld/fstp m32
+fld/fstp m64
+fadd st,st1
+fmul st,st1
+fadd m32
+fmul m32
+fxch
+fdiv st,st1
+fsqrt
+fcomp+fnstsw
+fistp m32
+fsin
+mixed int

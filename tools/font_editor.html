@@ -1,0 +1,314 @@
+<!doctype html>
+<!-- Copyright 2026 Vayner Systems - Apache License 2.0 (see LICENSE / NOTICE) -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>VGA Font Editor</title>
+<style>
+:root {
+  --bg: #f4f4f1; --panel: #ffffff; --ink: #1d1d1b; --muted: #6b6b66; --line: #d6d6d0;
+  --accent: #2456c8; --on: #1d1d1b; --off: #ffffff; --ref: rgba(36,86,200,.28); --sel: #2456c8;
+  --crt-bg: #000; --crt-fg: #aaa;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #161615; --panel: #20201e; --ink: #e9e9e4; --muted: #9a9a93; --line: #3a3a36;
+    --accent: #7ea2ff; --on: #e9e9e4; --off: #121211; --ref: rgba(126,162,255,.30); --sel: #7ea2ff;
+  }
+}
+:root[data-theme="dark"] {
+  --bg: #161615; --panel: #20201e; --ink: #e9e9e4; --muted: #9a9a93; --line: #3a3a36;
+  --accent: #7ea2ff; --on: #e9e9e4; --off: #121211; --ref: rgba(126,162,255,.30); --sel: #7ea2ff;
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--ink);
+  font: 14px/1.4 system-ui, -apple-system, "Segoe UI", sans-serif; }
+header { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; padding: 10px 16px;
+  border-bottom: 1px solid var(--line); background: var(--panel); position: sticky; top: 0; z-index: 2; }
+header h1 { font-size: 15px; margin: 0 12px 0 0; font-weight: 600; }
+button, select, label.btn { font: inherit; padding: 5px 10px; border: 1px solid var(--line); border-radius: 6px;
+  background: var(--panel); color: var(--ink); cursor: pointer; }
+button:hover, label.btn:hover { border-color: var(--accent); }
+button.primary { background: var(--accent); color: #fff; border-color: var(--accent); }
+.status { color: var(--muted); font-size: 12px; margin-left: auto; }
+main { display: grid; grid-template-columns: minmax(300px, 1fr) minmax(320px, 520px); gap: 16px; padding: 16px; }
+@media (max-width: 860px) { main { grid-template-columns: 1fr; } }
+section { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 12px; min-width: 0; }
+h2 { font-size: 13px; margin: 0 0 8px; color: var(--muted); font-weight: 600; text-transform: uppercase; letter-spacing: .04em; }
+#charmap { display: grid; grid-template-columns: repeat(16, 1fr); gap: 2px; }
+.cell { border: 1px solid var(--line); border-radius: 3px; padding: 2px 0 1px; text-align: center; cursor: pointer;
+  background: var(--panel); min-width: 0; }
+.cell canvas { display: block; margin: 0 auto; image-rendering: pixelated; width: 100%; max-width: 24px; height: auto; }
+.cell .code { font: 9px/1 ui-monospace, monospace; color: var(--muted); }
+.cell.sel { outline: 2px solid var(--sel); outline-offset: -1px; }
+.cell.empty .code { color: #c0392b; }
+#editwrap { display: flex; flex-direction: column; gap: 10px; }
+#gridbox { display: flex; gap: 14px; align-items: flex-start; flex-wrap: wrap; }
+#grid { touch-action: none; cursor: crosshair; border: 1px solid var(--line); max-width: 100%; height: auto; }
+.info { font: 13px ui-monospace, monospace; }
+.info b { font-size: 28px; font-family: system-ui; display: block; }
+.tools { display: flex; flex-wrap: wrap; gap: 6px; }
+#preview { background: var(--crt-bg); border-radius: 6px; padding: 8px; overflow: auto; }
+#preview canvas { image-rendering: pixelated; display: block; }
+textarea { width: 100%; font: 13px ui-monospace, monospace; background: var(--panel); color: var(--ink);
+  border: 1px solid var(--line); border-radius: 6px; padding: 6px; }
+.help { color: var(--muted); font-size: 12px; }
+kbd { font: 11px ui-monospace, monospace; border: 1px solid var(--line); border-radius: 3px; padding: 0 3px; }
+input[type=file] { display: none; }
+</style>
+</head>
+<body>
+<header>
+  <h1>VGA Font Editor</h1>
+  <label class="btn">Open… <input type="file" id="open" accept=".txt"></label>
+  <button class="primary" id="save">Save .txt</button>
+  <label class="btn" title="Show another font faintly under the grid">Reference… <input type="file" id="openref" accept=".txt"></label>
+  <button id="clearref" hidden>Hide reference</button>
+  <select id="newsize" title="Start an empty font">
+    <option value="">New font…</option><option>8</option><option>14</option><option>16</option>
+  </select>
+  <span class="status" id="status">Open bios/vga/fonts/vga8x16.txt (or 8x14 / 8x8) to start.</span>
+</header>
+<main>
+  <section>
+    <h2>Characters (code page 437)</h2>
+    <div id="charmap"></div>
+    <p class="help">Red codes are empty glyphs. Arrow keys move between characters when the grid isn't focused on a text box.</p>
+  </section>
+  <section id="editwrap">
+    <h2>Glyph</h2>
+    <div id="gridbox">
+      <canvas id="grid"></canvas>
+      <div class="info" id="info"></div>
+    </div>
+    <div class="tools">
+      <button data-op="up" title="Shift up">↑</button><button data-op="down" title="Shift down">↓</button>
+      <button data-op="left" title="Shift left">←</button><button data-op="right" title="Shift right">→</button>
+      <button data-op="fliph">Flip ↔</button><button data-op="flipv">Flip ↕</button>
+      <button data-op="invert">Invert</button><button data-op="clear">Clear</button>
+      <button data-op="copy">Copy</button><button data-op="paste">Paste</button>
+      <button data-op="fromref" title="Copy this glyph from the reference font (rows cropped/padded to fit)">From reference</button>
+      <button data-op="undo">Undo</button>
+    </div>
+    <p class="help">Click or drag to draw; the first pixel decides draw or erase. Right-drag always erases.
+      <kbd>Ctrl+Z</kbd> undo, <kbd>Ctrl+C</kbd>/<kbd>Ctrl+V</kbd> copy/paste a glyph, <kbd>←↑→↓</kbd> next/previous character.</p>
+    <h2>Preview</h2>
+    <textarea id="sample" rows="4" spellcheck="false">C:\WINDOWS> DIR *.SYS
+The quick brown fox jumps over the lazy dog 0123456789
+╔══════╦══════╗ ░▒▓█ ▄▀ ♥♦♣♠ ☺☻ ½¼ αßπΣ ±≥≤ ÷≈°
+║ Arty ║ VGA  ║ ┌─┬─┐ ├─┼─┤ └─┴─┘ ÄÖÜ äöü éèê ç ñ</textarea>
+    <div id="preview"><canvas id="pv"></canvas></div>
+    <label class="help"><input type="checkbox" id="pv2x" checked> 2× &nbsp;
+      <select id="pvcol"><option value="#aaa">grey on black</option><option value="#fff">white on black</option>
+      <option value="#5f5">green</option><option value="#fa0">amber</option></select></label>
+  </section>
+</main>
+<script>
+"use strict";
+// CP437 -> Unicode
+const CP = (" ☺☻♥♦♣♠•◘○◙♂♀♪♫☼►◄↕‼¶§▬↨↑↓→←∟↔▲▼" +
+  " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~⌂" +
+  "ÇüéâäàåçêëèïîìÄÅÉæÆôöòûùÿÖÜ¢£¥₧ƒáíóúñÑªº¿⌐¬½¼¡«»░▒▓│┤╡╢╖╕╣║╗╝╜╛┐└┴┬├─┼╞╟╚╔╩╦╠═╬╧╨╤╥╙╘╒╓╫╪┘┌█▄▌▐▀" +
+  "αßΓπΣσµτΦΘΩδ∞φε∩≡±≥≤⌠⌡÷≈°∙·√ⁿ²■\u00a0").split("");
+const UNI = new Map(CP.map((ch, i) => [ch, i]));
+const NAMES = {0:"NUL",0x20:"space",0xFF:"NBSP"};
+
+let font = null;          // {h, glyphs: [256][h] row bytes, header: [lines], name}
+let ref = null;           // reference font, same shape
+let cur = 0x41, clip = null, undo = [], dirty = false;
+const $ = id => document.getElementById(id);
+const store = { get(k) { try { return localStorage.getItem(k); } catch (e) { return null; } },
+                set(k, v) { try { localStorage.setItem(k, v); } catch (e) {} } };
+
+function parse(text, name) {
+  let h = null, header = [], glyphs = [], c = null, rows = [];
+  const lines = text.split(/\r?\n/);
+  const close = n => { if (c !== null) { if (rows.length !== h) throw `line ${n}: glyph ${hex(c)} has ${rows.length} rows, expected ${h}`; glyphs[c] = rows; } };
+  lines.forEach((raw, i) => {
+    const line = raw.trimEnd(), n = i + 1;
+    if (line.startsWith(";")) { if (h === null) header.push(line); return; }
+    if (!line.trim()) return;
+    let m = line.match(/^size\s+8x(\d+)/);
+    if (m) { h = +m[1]; if (![8, 14, 16].includes(h)) throw `line ${n}: height must be 8, 14 or 16`; return; }
+    m = line.match(/^glyph\s+([0-9A-Fa-f]{2})/);
+    if (m) { if (h === null) throw `line ${n}: 'size' must come first`; close(n); c = parseInt(m[1], 16); rows = []; return; }
+    const b = line.trim();
+    if (c === null || b.length !== 8 || /[^#.]/.test(b)) throw `line ${n}: bad pixel row "${b}"`;
+    rows.push(parseInt(b.replace(/#/g, "1").replace(/\./g, "0"), 2));
+  });
+  close(lines.length);
+  if (h === null) throw "no 'size' line";
+  for (let i = 0; i < 256; i++) if (!glyphs[i]) glyphs[i] = new Array(h).fill(0);
+  return { h, glyphs, header, name };
+}
+function serialize(f) {
+  const out = [...f.header, `size 8x${f.h}`];
+  for (let c = 0; c < 256; c++) {
+    out.push(`glyph ${hex(c)}  ${c && c !== 0xFF ? CP[c] : ""}`.trimEnd());
+    for (const r of f.glyphs[c]) out.push(r.toString(2).padStart(8, "0").replace(/1/g, "#").replace(/0/g, "."));
+  }
+  return out.join("\n") + "\n";
+}
+const hex = c => c.toString(16).toUpperCase().padStart(2, "0");
+const css = v => getComputedStyle(document.documentElement).getPropertyValue(v).trim();
+
+// ---------- character map
+function buildMap() {
+  const map = $("charmap"); map.innerHTML = "";
+  for (let c = 0; c < 256; c++) {
+    const d = document.createElement("div"); d.className = "cell"; d.dataset.c = c;
+    d.title = `${hex(c)}  ${NAMES[c] || CP[c]}`;
+    const cv = document.createElement("canvas"); cv.width = 8; cv.height = font ? font.h : 16;
+    const lab = document.createElement("div"); lab.className = "code"; lab.textContent = hex(c);
+    d.append(cv, lab); d.onclick = () => select(c); map.append(d);
+  }
+  for (let c = 0; c < 256; c++) drawCell(c);
+  markSel();
+}
+function drawCell(c) {
+  const d = $("charmap").children[c]; if (!d || !font) return;
+  const cv = d.firstChild, g = cv.getContext("2d");
+  cv.height = font.h; g.fillStyle = css("--off"); g.fillRect(0, 0, 8, font.h); g.fillStyle = css("--on");
+  font.glyphs[c].forEach((r, y) => { for (let x = 0; x < 8; x++) if (r & (0x80 >> x)) g.fillRect(x, y, 1, 1); });
+  d.classList.toggle("empty", c !== 0 && c !== 0x20 && c !== 0xFF && font.glyphs[c].every(r => !r));
+}
+function markSel() { [...$("charmap").children].forEach((d, i) => d.classList.toggle("sel", i === cur)); }
+
+// ---------- editing grid
+const PX = 28;
+function drawGrid() {
+  const cv = $("grid"), g = cv.getContext("2d");
+  if (!font) { cv.width = cv.height = 0; return; }
+  cv.width = 8 * PX + 1; cv.height = font.h * PX + 1;
+  g.fillStyle = css("--off"); g.fillRect(0, 0, cv.width, cv.height);
+  const R = ref && ref.glyphs[cur];
+  for (let y = 0; y < font.h; y++) for (let x = 0; x < 8; x++) {
+    const on = font.glyphs[cur][y] & (0x80 >> x);
+    if (on) { g.fillStyle = css("--on"); g.fillRect(x * PX, y * PX, PX, PX); }
+    else if (R && y < ref.h && (R[y] & (0x80 >> x))) { g.fillStyle = css("--ref"); g.fillRect(x * PX, y * PX, PX, PX); }
+  }
+  g.strokeStyle = css("--line"); g.lineWidth = 1;
+  for (let x = 0; x <= 8; x++) { g.beginPath(); g.moveTo(x * PX + .5, 0); g.lineTo(x * PX + .5, cv.height); g.stroke(); }
+  for (let y = 0; y <= font.h; y++) { g.beginPath(); g.moveTo(0, y * PX + .5); g.lineTo(cv.width, y * PX + .5); g.stroke(); }
+  const ch = NAMES[cur] || CP[cur];
+  $("info").innerHTML = `<b>${cur === 0 || cur === 0x20 || cur === 0xFF ? "&nbsp;" : ch}</b>code ${hex(cur)}h (${cur})<br>U+${ch.codePointAt(0).toString(16).toUpperCase().padStart(4, "0")} ${NAMES[cur] || ""}<br>8×${font.h}` +
+    (ref ? `<br><span class="help">reference: ${ref.name}</span>` : "");
+}
+function snapshot() { undo.push({ c: cur, rows: [...font.glyphs[cur]] }); if (undo.length > 500) undo.shift(); }
+function changed() { dirty = true; drawGrid(); drawCell(cur); drawPreview(); autosave(); }
+let painting = null;
+$("grid").addEventListener("pointerdown", e => {
+  if (!font) return;
+  const p = cell(e); if (!p) return;
+  e.preventDefault(); $("grid").setPointerCapture(e.pointerId); snapshot();
+  const on = font.glyphs[cur][p.y] & (0x80 >> p.x);
+  painting = e.button === 2 ? 0 : (on ? 0 : 1); paint(p);
+});
+$("grid").addEventListener("pointermove", e => { if (painting !== null) { const p = cell(e); if (p) paint(p); } });
+addEventListener("pointerup", () => painting = null);
+$("grid").addEventListener("contextmenu", e => e.preventDefault());
+function cell(e) {
+  const r = $("grid").getBoundingClientRect(), sx = $("grid").width / r.width;
+  const x = Math.floor((e.clientX - r.left) * sx / PX), y = Math.floor((e.clientY - r.top) * sx / PX);
+  return x >= 0 && x < 8 && y >= 0 && y < font.h ? { x, y } : null;
+}
+function paint(p) {
+  const rows = font.glyphs[cur], m = 0x80 >> p.x;
+  const v = painting ? rows[p.y] | m : rows[p.y] & ~m;
+  if (v !== rows[p.y]) { rows[p.y] = v; changed(); }
+}
+function op(name) {
+  if (!font) return;
+  const g = font.glyphs[cur], h = font.h;
+  if (name === "undo") { const u = undo.pop(); if (u) { font.glyphs[u.c] = u.rows; select(u.c); changed(); } return; }
+  if (name === "copy") { clip = [...g]; status(`Copied ${hex(cur)}`); return; }
+  if (name === "paste" && !clip) return;
+  if (name === "fromref" && !ref) { status("Load a reference font first"); return; }
+  snapshot();
+  const f = {
+    up: () => [...g.slice(1), 0], down: () => [0, ...g.slice(0, -1)],
+    left: () => g.map(r => (r << 1) & 0xFF), right: () => g.map(r => r >> 1),
+    fliph: () => g.map(r => parseInt(r.toString(2).padStart(8, "0").split("").reverse().join(""), 2)),
+    flipv: () => [...g].reverse(), invert: () => g.map(r => ~r & 0xFF), clear: () => g.map(() => 0),
+    paste: () => fit(clip, h), fromref: () => fit(ref.glyphs[cur], h),
+  }[name];
+  font.glyphs[cur] = f(); changed();
+}
+function fit(rows, h) {            // crop or pad around the middle
+  if (rows.length === h) return [...rows];
+  const d = rows.length - h;
+  if (d > 0) return rows.slice(Math.floor(d / 2), Math.floor(d / 2) + h);
+  return [...new Array(Math.floor(-d / 2)).fill(0), ...rows, ...new Array(-d - Math.floor(-d / 2)).fill(0)];
+}
+document.querySelectorAll("[data-op]").forEach(b => b.onclick = () => op(b.dataset.op));
+function select(c) { cur = (c + 256) % 256; markSel(); drawGrid(); }
+addEventListener("keydown", e => {
+  if (e.target.tagName === "TEXTAREA" || e.target.tagName === "SELECT") return;
+  const k = e.key, ctrl = e.ctrlKey || e.metaKey;
+  if (ctrl && k.toLowerCase() === "z") { op("undo"); e.preventDefault(); }
+  else if (ctrl && k.toLowerCase() === "c") { op("copy"); e.preventDefault(); }
+  else if (ctrl && k.toLowerCase() === "v") { op("paste"); e.preventDefault(); }
+  else if (ctrl && k.toLowerCase() === "s") { save(); e.preventDefault(); }
+  else if (k === "ArrowRight") { select(cur + 1); e.preventDefault(); }
+  else if (k === "ArrowLeft") { select(cur - 1); e.preventDefault(); }
+  else if (k === "ArrowDown") { select(cur + 16); e.preventDefault(); }
+  else if (k === "ArrowUp") { select(cur - 16); e.preventDefault(); }
+});
+
+// ---------- preview (text rendered with the font, like a text-mode screen)
+function drawPreview() {
+  if (!font) return;
+  const lines = $("sample").value.split("\n"), w = Math.max(1, ...lines.map(l => [...l].length));
+  const cv = $("pv"), g = cv.getContext("2d"), s = $("pv2x").checked ? 2 : 1;
+  cv.width = w * 8; cv.height = lines.length * font.h;
+  cv.style.width = cv.width * s + "px"; cv.style.height = cv.height * s + "px";
+  g.fillStyle = "#000"; g.fillRect(0, 0, cv.width, cv.height); g.fillStyle = $("pvcol").value;
+  lines.forEach((l, row) => [...l].forEach((ch, col) => {
+    const c = UNI.has(ch) ? UNI.get(ch) : 0x3F;
+    font.glyphs[c].forEach((r, y) => { for (let x = 0; x < 8; x++) if (r & (0x80 >> x)) g.fillRect(col * 8 + x, row * font.h + y, 1, 1); });
+  }));
+}
+["input", "change"].forEach(ev => { $("sample").addEventListener(ev, drawPreview); $("pv2x").addEventListener(ev, drawPreview); $("pvcol").addEventListener(ev, drawPreview); });
+
+// ---------- files
+function readFile(input, cb) {
+  const f = input.files[0]; if (!f) return;
+  f.text().then(t => { try { cb(parse(t, f.name)); } catch (e) { alert(`${f.name}: ${e}`); } input.value = ""; });
+}
+$("open").onchange = e => readFile(e.target, f => {
+  if (dirty && !confirm("Discard unsaved changes to the current font?")) return;
+  load(f); status(`Opened ${f.name} (8×${f.h})`);
+});
+$("openref").onchange = e => readFile(e.target, f => { ref = f; $("clearref").hidden = false; drawGrid(); status(`Reference: ${f.name}`); });
+$("clearref").onclick = () => { ref = null; $("clearref").hidden = true; drawGrid(); };
+$("newsize").onchange = e => {
+  const h = +e.target.value; e.target.value = ""; if (!h) return;
+  if (dirty && !confirm("Discard unsaved changes to the current font?")) return;
+  load({ h, glyphs: Array.from({ length: 256 }, () => new Array(h).fill(0)), name: `vga8x${h}.txt`,
+         header: [`; Vayner Systems VGA BIOS font - 8x${h}, code page 437`, "; source: drawn by Vayner Systems", "; licence: Apache-2.0 (see LICENSE / NOTICE)"] });
+};
+function load(f) { font = f; undo = []; dirty = false; buildMap(); select(cur); drawPreview(); autosave(); }
+function save() {
+  if (!font) return;
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(new Blob([serialize(font)], { type: "text/plain" }));
+  a.download = font.name || `vga8x${font.h}.txt`; a.click(); URL.revokeObjectURL(a.href);
+  dirty = false; status(`Saved ${a.download} - copy it to bios/vga/fonts/`);
+}
+$("save").onclick = save;
+let asTimer = 0;
+function autosave() { clearTimeout(asTimer); asTimer = setTimeout(() => font && store.set("vgafont-draft", JSON.stringify(font)), 400); }
+function status(t) { $("status").textContent = t; }
+addEventListener("beforeunload", e => { if (dirty) { e.preventDefault(); e.returnValue = ""; } });
+
+// restore a draft from this browser (a convenience only - Save is the real copy)
+try {
+  const d = JSON.parse(store.get("vgafont-draft") || "null");
+  if (d && d.glyphs && d.glyphs.length === 256) { load(d); status(`Restored the draft of ${d.name} from this browser - Save to keep it.`); }
+  else buildMap();
+} catch (e) { buildMap(); }
+matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => { if (font) { buildMap(); drawGrid(); } });
+</script>
+</body>
+</html>

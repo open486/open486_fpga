@@ -1,0 +1,31 @@
+reference CW 027F: hash 58627DDC host 58627DDC ok
+reference CW 037F: hash 1543ACA2 host 1543ACA2 ok
+reference CW 007F: hash AC4612DF host AC4612DF ok
+pass  0 v1 TS+#NM fnsave/frstor     CW 027F PIT  23: IRQ  4524  #NM  4523  (outside loop 1)  landed at  56 /  38 loop offsets  #NM on FWAIT 0  #PF 0 at 0  mismatches A 0 B 0
+pass  1 v1 TS+#NM fnsave/frstor     CW 027F PIT  31: IRQ   747  #NM   747  (outside loop 2)  landed at  54 /  35 loop offsets  #NM on FWAIT 0  #PF 0 at 0  mismatches A 0 B 0
+pass  2 v1 TS+#NM fnsave/frstor     CW 027F PIT  47: IRQ   280  #NM   280  (outside loop 2)  landed at  38 /  30 loop offsets  #NM on FWAIT 0  #PF 0 at 0  mismatches A 0 B 0
+pass  3 v1 TS+#NM fnsave/frstor     CW 027F PIT  71: IRQ   144  #NM   144  (outside loop 2)  landed at  38 /  30 loop offsets  #NM on FWAIT 0  #PF 0 at 0  mismatches A 0 B 0
+pass  4 v1 TS+#NM fnsave/frstor     CW 027F PIT 113: IRQ    78  #NM    78  (outside loop 2)  landed at  38 /  31 loop offsets  #NM on FWAIT 0  #PF 0 at 0  mismatches A 0 B 0
+pass  5 v2 TS+#NM fnstenv/fldenv    CW 027F PIT  29: IRQ   473  #NM   473  (outside loop 2)  landed at  51 /  35 loop offsets  #NM on FWAIT 0  #PF 0 at 0  mismatches A 0 B 0
+pass  6 v2 TS+#NM fnstenv/fldenv    CW 027F PIT  53: IRQ   183  #NM   183  (outside loop 2)  landed at  39 /  29 loop offsets  #NM on FWAIT 0  #PF 0 at 0  mismatches A 0 B 0
+pass  7 v2 TS+#NM fnstenv/fldenv    CW 027F PIT  89: IRQ    95  #NM    95  (outside loop 2)  landed at  29 /  24 loop offsets  #NM on FWAIT 0  #PF 0 at 0  mismatches A 0 B 0
+pass  8 v3 IRQ fnsave/frstor        CW 027F PIT  37: IRQ   333  #NM     0  (outside loop 1)  landed at  49 /   0 loop offsets  #NM on FWAIT 0  #PF 0 at 0  mismatches A 0 B 0
+pass  9 v3 IRQ fnsave/frstor        CW 027F PIT  67: IRQ   139  #NM     0  (outside loop 1)  landed at  39 /   0 loop offsets  #NM on FWAIT 0  #PF 0 at 0  mismatches A 0 B 0
+pass 10 v4 TS+#NM, MP=1             CW 027F PIT  41: IRQ   367  #NM   367  (outside loop 2)  landed at  42 /  34 loop offsets  #NM on FWAIT 0  #PF 0 at 0  mismatches A 0 B 0
+   FWAIT at +08B: IRQ landed on it (TS = MP = 1 there) True, #NM taken on it 0
+pass 11 v4 TS+#NM, MP=1             CW 027F PIT  97: IRQ    95  #NM    95  (outside loop 2)  landed at  36 /  27 loop offsets  #NM on FWAIT 0  #PF 0 at 0  mismatches A 0 B 0
+   FWAIT at +08B: IRQ landed on it (TS = MP = 1 there) True, #NM taken on it 0
+pass 12 v5 2 threads, lazy switch   CW 027F PIT  43: IRQ   676  #NM   676  (outside loop 4)  landed at  55 /  37 loop offsets  #NM on FWAIT 0  #PF 0 at 0  mismatches A 0 B 0
+pass 13 v5 2 threads, lazy switch   CW 027F PIT  79: IRQ   246  #NM   246  (outside loop 4)  landed at  45 /  34 loop offsets  #NM on FWAIT 0  #PF 0 at 0  mismatches A 0 B 0
+pass 14 v1 TS+#NM fnsave/frstor     CW 007F PIT  59: IRQ   191  #NM   191  (outside loop 3)  landed at  44 /  32 loop offsets  #NM on FWAIT 0  #PF 0 at 0  mismatches A 0 B 0
+pass 15 v5 2 threads, lazy switch   CW 007F PIT  61: IRQ   369  #NM   369  (outside loop 4)  landed at  49 /  35 loop offsets  #NM on FWAIT 0  #PF 0 at 0  mismatches A 0 B 0
+pass 16 v1 TS+#NM fnsave/frstor     CW 037F PIT  73: IRQ   146  #NM   146  (outside loop 2)  landed at  41 /  34 loop offsets  #NM on FWAIT 0  #PF 0 at 0  mismatches A 0 B 0
+pass 17 v2 TS+#NM fnstenv/fldenv    CW 007F PIT  83: IRQ   103  #NM   103  (outside loop 2)  landed at  25 /  20 loop offsets  #NM on FWAIT 0  #PF 0 at 0  mismatches A 0 B 0
+pass 18 v3 IRQ fnsave/frstor        CW 037F PIT 101: IRQ    88  #NM     0  (outside loop 1)  landed at  34 /   0 loop offsets  #NM on FWAIT 0  #PF 0 at 0  mismatches A 0 B 0
+pass 19 v6 TS+#NM + demand paging   CW 027F PIT 151: IRQ    67  #NM    67  (outside loop 67)  landed at  32 /  28 loop offsets  #NM on FWAIT 0  #PF 207 at 22  mismatches A 0 B 0
+pass 20 v6 TS+#NM + demand paging   CW 027F PIT 211: IRQ    43  #NM    43  (outside loop 44)  landed at  21 /  21 loop offsets  #NM on FWAIT 0  #PF 136 at 17  mismatches A 0 B 0
+pass 21 v6 TS+#NM + demand paging   CW 027F PIT 307: IRQ    28  #NM    28  (outside loop 29)  landed at  17 /  16 loop offsets  #NM on FWAIT 0  #PF 93 at 16  mismatches A 0 B 0
+pass 22 v6 TS+#NM + demand paging   CW 007F PIT 173: IRQ    55  #NM    55  (outside loop 55)  landed at  29 /  23 loop offsets  #NM on FWAIT 0  #PF 171 at 22  mismatches A 0 B 0
+total IRQ 9470, #NM 8909, #PF 607; distinct loop instructions where an IRQ landed 66, #NM 40, #PF 24 (of 65 instructions)
+instructions no IRQ landed on: 
+RESULT: PASS

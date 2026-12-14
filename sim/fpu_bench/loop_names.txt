@@ -1,0 +1,16 @@
+empty loop|0
+add reg|1
+mov [m],eax|1
+mov eax,[m]|1
+fxch|1
+fadd st,st1|1
+fmul st,st1|1
+fadd m32|1
+fld/fstp st0|2
+fst m32|1
+fst m64|1
+fld/fstp m32|2
+fist m32|1
+fcomp+fnstsw|3
+fdiv st,st1|1
+mixed|6

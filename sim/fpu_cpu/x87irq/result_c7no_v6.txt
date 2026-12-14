@@ -1,0 +1,10 @@
+reference CW 027F: hash 58627DDC host 58627DDC ok
+reference CW 037F: hash 1543ACA2 host 1543ACA2 ok
+reference CW 007F: hash AC4612DF host AC4612DF ok
+pass  0 v6 TS+#NM + demand paging   CW 027F PIT 151: IRQ    71  #NM    71  (outside loop 71)  landed at  37 /  30 loop offsets  #NM on FWAIT 0  #PF 220 at 24  mismatches A 0 B 0
+pass  1 v6 TS+#NM + demand paging   CW 027F PIT 211: IRQ    44  #NM    44  (outside loop 45)  landed at  22 /  18 loop offsets  #NM on FWAIT 0  #PF 139 at 22  mismatches A 0 B 0
+pass  2 v6 TS+#NM + demand paging   CW 027F PIT 307: IRQ    28  #NM    28  (outside loop 30)  landed at  10 /  10 loop offsets  #NM on FWAIT 0  #PF 93 at 16  mismatches A 0 B 0
+pass  3 v6 TS+#NM + demand paging   CW 007F PIT 173: IRQ    57  #NM    57  (outside loop 55)  landed at  28 /  24 loop offsets  #NM on FWAIT 0  #PF 176 at 20  mismatches A 0 B 0
+total IRQ 200, #NM 200, #PF 628; distinct loop instructions where an IRQ landed 45, #NM 35, #PF 25 (of 65 instructions)
+instructions no IRQ landed on: +002 shl    esi,0x6, +005 lea    esi,[ebp+esi*1+0x80], +00C test   bl,0x3f, +00F jne    31 <x87i_it+0x1b>, +011 fstp   st(0), +013 fstp   st(0), +018 fld    DWORD PTR [esi+0x2c], +01E jne    38 <x87i_it+0x22>, +022 fnstcw WORD PTR [esp], +02F mov    WORD PTR [esp+0x2],
+RESULT: PASS

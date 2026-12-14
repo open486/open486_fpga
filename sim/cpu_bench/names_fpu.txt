@@ -1,0 +1,11 @@
+empty loop|0|
+fadd st,st(1)|1|8-20
+fmul st,st(1)|1|16
+fdiv st,st(1)|1|73
+fsqrt|1|83-87
+fxch st(1)|1|4
+fld st / fstp st|2|4 / 3
+fld m32 / fstp m32|2|3 / 7
+fmul m32|1|11
+fild m32 / fistp m32|2|13 / 29
+fsin|1|257-354

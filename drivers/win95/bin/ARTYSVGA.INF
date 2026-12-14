@@ -1,0 +1,76 @@
+;
+; Windows 95 display driver INF for the Arty A7 PC: ASVGA linear-framebuffer
+; modes on an ISA-only machine. The display driver (ARTYSVGA.DRV) and its mini-VDD
+; (ARTYVDD.VXD: switches ASVGA off and on when a DOS program takes the full screen) are our
+; own: drivers/win95/src.
+;
+; Install: Device Manager > Display adapters > Standard Display Adapter (VGA) > Properties >
+; Driver > Change Driver > Have Disk, pointing at a folder holding only ARTYSVGA.INF,
+; ARTYSVGA.DRV, ARTYVDD.VXD and ARTYDD32.DLL (from the root of C: Windows says it finds no information). Modes:
+; 640x480, 800x600, 1024x768 at 256 colours or High Color (16 bit); resolution and colour-depth changes take effect
+; without a restart. DirectDraw: ARTYDD32.DLL is the 32-bit half of the driver's DirectDraw HAL
+; (docs/DIRECTDRAW.md).
+
+[version]
+Class=DISPLAY
+signature="$CHICAGO$"
+Provider=%Mfg%
+
+[DestinationDirs]
+DefaultDestDir  = 11    ; LDID_SYS
+ArtySvga.Copy   = 11
+
+[SourceDisksNames]
+1="Arty 7 SVGA w HW Acceleration Driver Disk",,1
+
+[SourceDisksFiles]
+ARTYSVGA.DRV=1
+ARTYVDD.VXD=1
+ARTYDD32.DLL=1
+
+[Manufacturer]
+%Mfg%=Mfg.Arty
+
+[Mfg.Arty]
+%ArtySvga.DeviceDesc%=ArtySvga,*PNP0900
+
+[ArtySvga]
+CopyFiles=ArtySvga.Copy
+DelReg=Prev.DelReg
+AddReg=ArtySvga_AddReg
+
+[ArtySvga.Copy]
+ARTYSVGA.DRV
+ARTYVDD.VXD
+ARTYDD32.DLL
+
+[Prev.DelReg]
+HKR,,Ver
+HKR,,DevLoader
+HKR,DEFAULT
+HKR,MODES
+HKR,CURRENT
+
+[ArtySvga_AddReg]
+HKR,,Ver,,4.0
+HKR,,DevLoader,,*vdd
+HKR,DEFAULT,Mode,,"16,640,480"
+HKR,DEFAULT,drv,,ARTYSVGA.DRV
+HKR,DEFAULT,vdd,,"*vdd,*vflatd"
+HKR,DEFAULT,minivdd,,ARTYVDD.VXD
+HKR,DEFAULT,RefreshRate,,-1
+HKR,DEFAULT,DDC,,1
+HKR,DEFAULT,ExtModeSwitch,,0
+HKR,"MODES\4\640,480",drv,,vga.drv
+HKR,"MODES\4\640,480",vdd,,*vdd
+HKR,"MODES\8\640,480"
+HKR,"MODES\8\800,600"
+HKR,"MODES\8\1024,768"
+HKR,"MODES\16\640,480"
+HKR,"MODES\16\800,600"
+HKR,"MODES\16\1024,768"
+HKR,CURRENT,Mode,,"16,640,480"
+
+[Strings]
+Mfg="Vayner Systems"
+ArtySvga.DeviceDesc="Arty 7 SVGA w HW Acceleration"

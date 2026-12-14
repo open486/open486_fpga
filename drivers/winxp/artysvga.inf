@@ -1,0 +1,71 @@
+;
+; Arty 7 SVGA w HW Acceleration: Windows 2000 / XP display driver INF (our own driver: drivers/winxp).
+; ARTYSVGA.SYS (video miniport) + ARTYDISP.DLL (display driver). The board has no PCI and no PnP BIOS, so the
+; display is a root-enumerated device: ARTYINST.EXE creates it (hardware ID ARTY\ASVGA) and installs this INF.
+; Modes: 640x480, 800x600, 1024x768 at 256 colours or High Color (16 bit); default 1024x768x16.
+; Spec: drivers/winxp/SPEC.md (section 2.9).
+
+[Version]
+Signature   = "$Windows NT$"
+Class       = Display
+ClassGUID   = {4D36E968-E325-11CE-BFC1-08002BE10318}
+Provider    = %Mfg%
+DriverVer   = 12/12/2026,1.0.0.1
+
+[DestinationDirs]
+DefaultDestDir  = 11
+Arty.Miniport   = 12
+Arty.Display    = 11
+
+[SourceDisksNames]
+1 = %DiskName%,,,
+
+[SourceDisksFiles]
+artysvga.sys = 1
+artydisp.dll = 1
+
+[Manufacturer]
+%Mfg% = Arty
+
+[Arty]
+%DeviceDesc% = ArtySvga, ARTY\ASVGA
+
+[ArtySvga]
+CopyFiles = Arty.Miniport, Arty.Display
+
+[Arty.Miniport]
+artysvga.sys
+
+[Arty.Display]
+artydisp.dll
+
+[ArtySvga.SoftwareSettings]
+AddReg = Arty.SoftwareSettings
+
+[Arty.SoftwareSettings]
+HKR,, InstalledDisplayDrivers, %REG_MULTI_SZ%, artydisp
+HKR,, VideoDebugLevel, %REG_DWORD%, 0
+HKR,, DefaultSettings.BitsPerPel, %REG_DWORD%, 16
+HKR,, DefaultSettings.XResolution, %REG_DWORD%, 1024
+HKR,, DefaultSettings.YResolution, %REG_DWORD%, 768
+HKR,, DefaultSettings.VRefresh, %REG_DWORD%, 60
+HKR,, AccelMask, %REG_DWORD%, 15
+
+[ArtySvga.Services]
+AddService = artysvga, 0x00000002, Arty.Service
+
+[Arty.Service]
+DisplayName    = %DeviceDesc%
+ServiceType    = 1          ; kernel driver
+StartType      = 1          ; system start
+ErrorControl   = 0          ; ignore: Windows keeps going with VgaSave
+LoadOrderGroup = Video
+ServiceBinary  = %12%\artysvga.sys
+
+[Strings]
+Mfg          = "Vayner Systems"
+DeviceDesc   = "Arty 7 SVGA w HW Acceleration"
+DiskName     = "Arty 7 SVGA w HW Acceleration Driver Disk"
+REG_SZ       = 0x00000000
+REG_MULTI_SZ = 0x00010000
+REG_DWORD    = 0x00010001

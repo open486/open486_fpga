@@ -1,0 +1,3 @@
+*.inf -text
+# prebuilt driver files: keep them byte for byte (CR LF INFs)
+drivers/*/bin/** -text

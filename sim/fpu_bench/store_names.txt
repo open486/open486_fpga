@@ -1,0 +1,9 @@
+add reg
+mov [m],eax
+mov eax,[m]
+mov [m],eax x4
+fst m32
+fst m64
+fst st(1)
+fist m32
+fld m32

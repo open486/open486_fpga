@@ -1,0 +1,8 @@
+empty loop|0|
+LFB store (uncached)|1|framebuffer write
+LFB rep stosd x64|64|per dword
+LFB load (uncached)|1|framebuffer read
+RAM load, new line|1|L1 miss
+RAM store, new line|1|write-through
+RAM rep movsd x64 new|64|per dword
+RAM load, same line|1|L1 hit

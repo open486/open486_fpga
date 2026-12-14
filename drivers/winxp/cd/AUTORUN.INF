@@ -1,0 +1,4 @@
+[autorun]
+shellexecute=INSTALL.CMD
+action=Install the open486 drivers (display, network, sound)
+label=open486 drivers

@@ -1,0 +1,3 @@
+LIBRARY ARTYDD32
+EXPORTS
+DriverInit=DriverInit@4

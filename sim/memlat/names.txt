@@ -1,0 +1,13 @@
+01|setup
+10|chase 128K build
+11|chase 128K (L2 hits)
+12|chase 4M build
+13|chase 4M (DDR3)
+14|stream read 512K
+15|memcpy REP MOVSD 512K
+16|REP STOSD 256K
+17|render (VGA mode 13h)
+18|copy to A0000 (VGA)
+19|render (ASVGA 640x480x8 on)
+1A|copy to LFB
+EE|end

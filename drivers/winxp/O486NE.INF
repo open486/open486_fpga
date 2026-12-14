@@ -1,0 +1,76 @@
+; O486NE.INF - open486 PC: our NE2000-compatible network card (hw/rtl/port/ne2000.v)
+; for Windows XP and Windows 2000.
+;
+; The card sits at fixed resources (I/O 300h-31Fh, IRQ 3) and has no ISA PnP, so Windows
+; never detects it, and the in-box NE2000 entries are hidden from Add Hardware. This file
+; only adds a selectable model with our resources; the driver itself (ne2000.sys) and all
+; of its settings come from Windows' own NETNOVEL.INF (Include/Needs below), and the file
+; comes from Windows' driver cache or CD. Nothing from Microsoft is shipped here.
+;
+; Install: Control Panel > Add Hardware > Yes, I have already connected the hardware >
+; Add a new hardware device > Install the hardware that I manually select > Network adapters >
+; Have Disk > this folder > "open486 NE2000 (ISA, 300h IRQ 3)". See README.md.
+
+[Version]
+Signature   = "$Windows NT$"
+Class       = Net
+ClassGUID   = {4d36e972-e325-11ce-bfc1-08002be10318}
+Provider    = %O486%
+DriverVer   = 12/12/2026,1.0.0.0
+
+[Manufacturer]
+; Windows XP (5.1) and later read [O486.NTx86.5.1]; Windows 2000 does not know the
+; decoration and reads [O486]. Their NETNOVEL.INF section names differ.
+%O486% = O486, NTx86.5.1
+
+[O486]
+%NE.Desc% = O486NE.W2K, O486\NE2000_ISA
+
+[O486.NTx86.5.1]
+%NE.Desc% = O486NE.XP, O486\NE2000_ISA
+
+; ---- Windows XP -------------------------------------------------------------------------
+[O486NE.XP]
+Characteristics = 0x04          ; NCF_PHYSICAL
+BusType         = 1             ; ISA
+Include         = netnovel.inf
+Needs           = NE2000ISAPNP.ndi
+LogConfig       = O486NE.LC
+
+[O486NE.XP.FactDef]
+ConfigPriority  = HARDWIRED
+IOConfig        = 300-31F(FFFF::)
+IRQConfig       = 3
+
+[O486NE.XP.Services]
+Include         = netnovel.inf
+Needs           = NE2000ISAPNP.ndi.Services
+
+; ---- Windows 2000 -----------------------------------------------------------------------
+; (its legacy NE2000 section carries a LogConfig with a range of ports and IRQs, so we
+; pull in the PnP one, which has only the registry entries and the file copy)
+[O486NE.W2K]
+Characteristics = 0x04
+BusType         = 1
+Include         = netnovel.inf
+Needs           = *ne2000pls.ndi
+LogConfig       = O486NE.LC
+
+[O486NE.W2K.FactDef]
+ConfigPriority  = HARDWIRED
+IOConfig        = 300-31F(FFFF::)
+IRQConfig       = 3
+
+[O486NE.W2K.Services]
+Include         = netnovel.inf
+Needs           = *ne2000pls.ndi.Services
+
+; ---- the one and only configuration the card has ----------------------------------------
+[O486NE.LC]
+ConfigPriority  = HARDWIRED
+IOConfig        = 300-31F(FFFF::)
+IRQConfig       = 3
+
+[Strings]
+O486    = "open486"
+NE.Desc = "open486 NE2000 (ISA, 300h IRQ 3)"

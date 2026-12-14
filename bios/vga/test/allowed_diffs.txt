@@ -1,0 +1,40 @@
+# Copyright 2026 Vayner Systems - Apache License 2.0 (see LICENSE / NOTICE)
+#
+# Known, intended differences between a reference VGA BIOS (e.g. SeaVGABIOS: make -C sim/vgabios cmp) and our VGA
+# BIOS in a vgadump comparison (tools/vgadump_cmp.py --allow). Format:
+#   <case glob> <key>[.<index>] <reason>
+# docs/VGA_BIOS_IMPL.md 8 lists these with more detail.
+
+# ---- pointers into each BIOS's own ROM, and its fonts
+*               VEC         INT 1Fh / 43h point into each BIOS's ROM
+*               BDA2.7      40:A8h save-pointer table: address in each ROM
+*               BDA2.8      40:A8h save-pointer table: address in each ROM
+*               FPTR        font hashes: our fonts differ from the reference BIOS's
+*               PLANE.2     plane 2 holds the font: ours differs
+font-1130-*     RET.6       BP of the font pointer: offsets in each ROM
+state-1b        BUF.0       1Bh: static functionality table pointer (in each ROM)
+state-1b        BUF.1       1Bh: static functionality table pointer (in each ROM)
+state-1b        BUF.37      1Bh copies 40:A8h (address in each ROM)
+state-1b        BUF.38      1Bh copies 40:A8h (address in each ROM)
+state-1b        BUF.4[3-8]  1Bh copies INT 1Fh / 43h (addresses in each ROM)
+post            *           POST state: ours prints its banner; QEMU's SeaBIOS / the sim wrapper differ before the test starts
+get-mode        *           (same screen as post)
+dcc             *           (same screen as post)
+ega-info        *           (same screen as post)
+
+# ---- frames that show the BIOS's own text font
+mode03          FRAME       text in our 8x16 font
+mode01          FRAME       text in our 8x16 font
+mode07          FRAME       text in our 8x16 font
+mode03-page1    FRAME       text in our 8x16 font
+
+# ---- reference quirks (SeaVGABIOS agrees with ours)
+
+# ---- ours follows IBM where the references do not
+mode01-200      BDA2.5      12h/30h: 40:89h bit 7 = 200 lines, as IBM documents it
+mode04-pal      BDA.29      0Bh keeps 40:66h (CGA palette register) up to date
+save-1c-rt      MISC        both references restore misc = 63h after saving mode 12h (E3h); ours restores E3h
+dcc-set         CRTC.17     (state left by the case above)
+dcc-set         MISC        (state left by the case above)
+mode13          PLANE.[13]  simulation: plane bytes beyond the 64 KB chain-4 window hold the previous mode's text (fonts differ)
+dcc-set         DAC         (state left by the case above)

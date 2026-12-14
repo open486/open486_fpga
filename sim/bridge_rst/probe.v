@@ -1,0 +1,1 @@
+module probe; initial begin #1; wait (tb.calib); repeat (40) @(posedge tb.clk); repeat (60) begin @(posedge tb.clk); if (tb.read || tb.write || tb.readdatavalid) $display("%0t rst %b rd %b wr %b a %h wait %b rdv %b st %0d", $time, tb.rst_n, tb.read, tb.write, tb.address, tb.waitrequest, tb.readdatavalid, tb.dut.state); end $finish; end endmodule

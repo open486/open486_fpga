@@ -1,0 +1,12 @@
+empty loop|0
+add reg|1
+fld m32/fstp st0|2
+fld st1/fstp st0|2
+fmul m32|1
+fmul st,st1|1
+fadd st1,st|1
+fxch|1
+fld+fmul+faddp|3
+fst m32|1
+mp3 synthesis|24
+mp3, x87 only|20

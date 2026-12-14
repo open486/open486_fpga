@@ -1,0 +1,33 @@
+build/
+*.jou
+*.log
+*.str
+.Xil/
+*.bit
+*.bin
+*.img
+# generated: simulation binaries / objects, lockstep traces, copied ROM images, built DOS tools
+*.vvp
+*.o
+__pycache__/
+sim/*/obj/
+sim/vga_own/run_*/
+sim/fpu_cpu/*/host
+sim/fpu_cpu/*/bad.json
+sim/fpu_cpu/*/compare.txt
+sim/fpu_cpu/*/sim_tail.txt
+tools/lockstep/directed/*.ref.txt
+tools/lockstep/directed/*.rtl.txt
+tools/*/*.COM
+tools/*/OUT.TXT
+sim/pc_soc/build[0-9]*/
+
+# generated on every run (tools/lockstep/run_x87irq.sh, tools/lockstep/gen/x87_*.py)
+sim/fpu_cpu/x87*/body.S
+sim/fpu_cpu/x87*/host.S
+sim/fpu_cpu/x87*/host.c
+sim/fpu_cpu/x87*/meta.json
+sim/fpu_cpu/x87*/rom.S
+sim/fpu_cpu/x87*/blob.bin
+__pycache__/
+*.pyc

@@ -1,0 +1,64 @@
+; O486SB16.INF - open486 PC: our Sound Blaster 16 (DSP and mixer, MPU-401, OPL3)
+; for Windows XP and Windows 2000.
+;
+; The card sits at fixed resources and has no ISA PnP, so Windows never detects it, and the
+; in-box Sound Blaster 16 entries are hidden from Add Hardware. This file only adds a
+; selectable model with our resources; the driver (ctlsb16.sys, Windows' WDM Sound Blaster
+; 16 driver) and its settings come from Windows' own WDMA_CTL.INF, KS.INF and WDMAUDIO.INF
+; (Include/Needs below), and the files come from Windows' driver cache or CD. Nothing from
+; Microsoft is shipped here. The section names used are the same in Windows 2000 and XP.
+;
+; Install: Control Panel > Add Hardware > Yes, I have already connected the hardware >
+; Add a new hardware device > Install the hardware that I manually select >
+; Sound, video and game controllers > Have Disk > this folder >
+; "open486 Sound Blaster 16 (220h IRQ 5 DMA 1/5)". See README.md.
+
+[Version]
+Signature   = "$Windows NT$"
+Class       = MEDIA
+ClassGUID   = {4d36e96c-e325-11ce-bfc1-08002be10318}
+Provider    = %O486%
+DriverVer   = 12/12/2026,1.0.0.0
+
+[Manufacturer]
+%O486% = O486
+
+[O486]
+%SB.Desc% = O486SB, O486\SB16_ISA
+
+[O486SB.NT]
+Include   = ks.inf, wdmaudio.inf, wdma_ctl.inf
+Needs     = KS.Registration, WDMAUDIO.Registration.NT, WDM_SB16.NT
+LogConfig = O486SB.LC
+
+[O486SB.NT.FactDef]
+ConfigPriority = HARDWIRED
+IOConfig       = 220-22F(FFFF::)
+IOConfig       = 330-331(FFFF::)
+IOConfig       = 388-38B(FFFF::)
+IRQConfig      = 5
+DMAConfig      = 1
+DMAConfig      = 5
+
+[O486SB.NT.Interfaces]
+Include   = wdma_ctl.inf
+Needs     = WDM_SB16.NT.Interfaces
+
+[O486SB.NT.Services]
+Include   = wdma_ctl.inf
+Needs     = WDM_SB16.NT.Services
+
+; The one configuration the card has. Order matters to the driver: DSP base, MPU-401,
+; OPL3; 8-bit DMA, then 16-bit DMA.
+[O486SB.LC]
+ConfigPriority = HARDWIRED
+IOConfig       = 220-22F(FFFF::)
+IOConfig       = 330-331(FFFF::)
+IOConfig       = 388-38B(FFFF::)
+IRQConfig      = 5
+DMAConfig      = 1
+DMAConfig      = 5
+
+[Strings]
+O486    = "open486"
+SB.Desc = "open486 Sound Blaster 16 (220h IRQ 5 DMA 1/5)"

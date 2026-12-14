@@ -1,0 +1,9 @@
+REGEDIT4
+
+; test machines only (spec 4.3 T2.4): Right Ctrl + Scroll Lock twice = blue screen; stay on it (no automatic restart)
+[HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Services\i8042prt\Parameters]
+"CrashOnCtrlScroll"=dword:00000001
+
+[HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\CrashControl]
+"AutoReboot"=dword:00000000
+"CrashDumpEnabled"=dword:00000000
