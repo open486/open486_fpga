@@ -68,7 +68,7 @@ is used). Its top row: 1 MCLK, 2 LRCK, 3 SCLK, 4 SDIN, 5 GND, 6 VCC (3.3 V).
   (post-synthesis: +38 LUTs, +101 FFs). The clk_i2s domain has 75 ns of slack; the crossing paths 8-9 ns of their 10.
 - **Timing at SYS90**: ck_I2Sa (default placer) missed by 0.117 ns on core 3 / FPU paths (clk_cpu, nothing of the audio;
   the baseline ck_T85c met by only +0.005). ck_I2Sb, the same sources with `PLACE_DIRECTIVE=ExtraNetDelay_high`:
-  **WNS +0.001, WHS +0.050**, 52,251 LUTs, 15,037 slices (94.9 %). Not board-tested yet.
+  **WNS +0.001, WHS +0.050**, 52,251 LUTs, 15,037 slices (94.9 %). Validated on the board.
 
 ### Sigma-delta (default)
 

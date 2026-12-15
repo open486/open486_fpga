@@ -63,7 +63,7 @@ Other masters: `pc_dma` → SDRAM, `driver_sd` → {SDRAM, hdd.sd_slave, floppy.
 
 Two layouts, chosen by the `EXTBOARD` build define (default: today's separate Pmods, below).
 
-### `EXTBOARD`: the VGA + USB + SD extension board (12 Dec 2026, not board-tested yet)
+### `EXTBOARD`: the VGA + USB + SD extension board (12 Dec 2026, validated on the board)
 
 The extension board (KiCad: `pmods/PMOD VGA_WITH_USB_AND_SD`, PCB 21 Nov 2026 = gerbers v1) plugs into JB, JC and JD
 (`hw/constraints/arty_extboard.xdc` + `arty_usb.xdc`); JA takes the Pmod I2S2 (`AUDIO_I2S`, docs/AUDIO.md).
