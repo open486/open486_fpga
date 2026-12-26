@@ -565,7 +565,7 @@ endfunction
 reg signed [27:0] vl, vr, fl, fr;
 // (two register stages, for 85 MHz: the gains (master x voice, 5 x 5 bits) and the products are registered
 // before the rounding divide; one multiply + one adder per stage. A volume change shows one clock later.)
-reg signed [10:0] gvl, gvr, gfl, gfr;           // 0..961
+(* use_dsp = "yes" *) reg signed [10:0] gvl, gvr, gfl, gfr;           // 0..961
 reg signed [27:0] pvl, pvr, pfl, pfr;
 always @(posedge clk) begin
     gvl <= $signed({ 1'b0, { 5'd0, mx[0][7:3] } * { 5'd0, mx[2][7:3] } });
@@ -579,7 +579,7 @@ always @(posedge clk) begin
 end
 `ifdef CD_AUDIO
 // CD audio: master x CD volume (36h / 37h), the output switches (3Ch bit 2 left, bit 1 right), as the FM's stages
-reg signed [10:0] gcl, gcr;
+(* use_dsp = "yes" *) reg signed [10:0] gcl, gcr;
 reg signed [27:0] pcl, pcr, ccl, ccr;
 always @(posedge clk) begin
     gcl <= mx[12][2] ? $signed({ 1'b0, { 5'd0, mx[0][7:3] } * { 5'd0, mx[6][7:3] } }) : 11'sd0;
@@ -610,12 +610,15 @@ assign pcm_r = sr[15:0];
 
 // status LEDs, held ~0.1 s so short events show
 // (the signal level compared one clock late: the mixer output is combinational, 14 levels at 90 MHz)
-reg  [22:0] led_a, led_s;
+reg  [21:0] led_div;                            // (one divider; the LEDs hold for 2-3 of its 42 ms)
+reg         led_tk;
+reg  [1:0]  led_a, led_s;
 reg         loud;
 always @(posedge clk) begin
     loud  <= sl > 18'sd512 || sl < -18'sd512;
-    led_a <= act ? 23'h7FFFFF : (led_a != 0 ? led_a - 23'd1 : 23'd0);
-    led_s <= loud ? 23'h7FFFFF : (led_s != 0 ? led_s - 23'd1 : 23'd0);
+    { led_tk, led_div } <= led_div + 23'd1;
+    if (act)  led_a <= 2'd3; else if (led_tk && led_a != 2'd0) led_a <= led_a - 2'd1;
+    if (loud) led_s <= 2'd3; else if (led_tk && led_s != 2'd0) led_s <= led_s - 2'd1;
 end
 assign led_active = led_a != 0;
 assign led_signal = led_s != 0;

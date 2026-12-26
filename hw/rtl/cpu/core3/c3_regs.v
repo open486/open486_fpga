@@ -38,13 +38,11 @@ reg  [31:0] ef;
 // instruction may commit register writes before a later micro-op faults or walks; W then restarts the instruction
 // with these restored (stores already done stay done, as on the 486 / QEMU). Memory-side state is not undone.
 reg  [31:0] sh  [0:7];
+reg         ckd;                            // (the copy into it is due)
 reg  [31:0] shf;
 reg  [15:0] shs;                            // ... and SS (an event's stack switch loads SS before its pushes)
 reg  [63:0] shd;
 wire [31:0] efn = fl_en ? ((fl_val & 32'h00277FD5) | 32'h00000002) : ef;
-function [31:0] nxt(input [3:0] k, input [31:0] old);
-    nxt = (wr_en && wr_idx == k) ? wr_val : (sp_en && sp_idx == k) ? sp_val : old;
-endfunction
 integer i;
 always @(posedge clk or negedge rst_n) begin
     if(!rst_n) begin
@@ -57,24 +55,15 @@ always @(posedge clk or negedge rst_n) begin
         for(i = 0; i < 6; i = i + 1) begin sel[i] <= 16'd0; sd[i] <= 64'h0000_9300_0000_FFFF; end
         sel[1] <= 16'hF000; sd[1] <= 64'hFF00_9BFF_0000_FFFF;     // CS base FFFF0000
         ef <= 32'h00000002;
-        for(i = 0; i < 8; i = i + 1) sh[i] <= 32'd0;
-`ifdef CPU586
-        sh[2] <= 32'h0000052C; shf <= 32'h00000002; shs <= 16'd0; shd <= 64'h0000_9300_0000_FFFF;
-`else
-        sh[2] <= 32'h00000480; shf <= 32'h00000002; shs <= 16'd0; shd <= 64'h0000_9300_0000_FFFF;
-`endif
     end
     else if(undo) begin
-        for(i = 0; i < 8; i = i + 1) r[i] <= sh[i];
-        ef <= shf; sel[2] <= shs; sd[2] <= shd;
+        // (ckd: the checkpoint is what r / ef / SS hold, not yet copied)
+        if(!ckd) begin
+            for(i = 0; i < 8; i = i + 1) r[i] <= sh[i];
+            ef <= shf; sel[2] <= shs; sd[2] <= shd;
+        end
     end
     else begin
-        if(ckpt) begin
-            for(i = 0; i < 8; i = i + 1) sh[i] <= nxt(i[3:0], r[i]);
-            shf <= efn;
-            shs <= (sg_en && sg_idx == 3'd2) ? sg_sel : sel[2];
-            shd <= (sg_en && sg_idx == 3'd2) ? sg_desc : sd[2];
-        end
         if(sp_en) r[sp_idx] <= sp_val;
         if(wr_en) r[wr_idx] <= wr_val;
         ef <= efn;
@@ -82,9 +71,17 @@ always @(posedge clk or negedge rst_n) begin
         for(i = 0; i < 6; i = i + 1) if(segnull[i]) begin sel[i] <= 16'd0; sd[i][47] <= 1'b0; end
     end
 end
+// The checkpoint is taken a clock after ckpt, from the registers themselves (no write muxes of its own). An undo in that
+// very clock leaves them alone (above); the copy is made all the same, a second undo may follow.
+always @(posedge clk or negedge rst_n) if(!rst_n) ckd <= 1'b1; else ckd <= ckpt && !undo;
+integer j;
+always @(posedge clk) if(ckd) begin
+    for(j = 0; j < 8; j = j + 1) sh[j] <= r[j];
+    shf <= ef; shs <= sel[2]; shd <= sd[2];
+end
 genvar g;
 generate for(g = 0; g < 16; g = g + 1) begin : rd_gpr assign gpr[g*32 +: 32] = r[g]; end endgenerate
 generate for(g = 0; g < 6; g = g + 1) begin : rd_seg assign sels[g*16 +: 16] = sel[g]; assign descs[g*64 +: 64] = sd[g]; end endgenerate
 assign eflags = ef;
-assign ef_ck  = shf;
+assign ef_ck  = ckd ? ef : shf;
 endmodule

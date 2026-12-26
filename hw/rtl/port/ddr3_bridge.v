@@ -27,6 +27,9 @@
 //     so a read always sees earlier writes.
 // MIG side (ui_clk): pops commands, drives app_en / app_wdf_*, pushes read lines back.
 //
+// DDR1CLK (build define): clk and ui_clk are one clock (the CPU runs on the DDR3 controller's) - both FIFOs are one-clock
+// ones (sync_fifo), a DDR3 read is ~6 clocks shorter.
+//
 // Addresses: byte address bits [27:0]. PC RAM is DDR3 0..128 MB; mem_map sends the ASVGA framebuffer window
 // (physical 0xE0000000) to 0x08000000+ (DDR3 128 MB+), our VGA's memory is at 0x09000000.
 //
@@ -39,7 +42,8 @@ module ddr3_bridge #(
     parameter LW             = 24,              // line number: byte address [27:4]
     parameter WC_IDLE        = 15,              // write combining: push an idle open line after this many cycles
     parameter L2             = 1,               // L2 cache on
-    parameter L2_IDX_BITS    = 13               // 8192 lines x 16 bytes = 128 KB
+    parameter L2_IDX_BITS    = 13,              // 8192 lines x 16 bytes = 128 KB
+    parameter PF             = 1                // fetch the next line into the L2 ahead of its use ("fetch ahead" below)
 )(
     // ---- system side
     input               clk,
@@ -55,6 +59,9 @@ module ddr3_bridge #(
     output              waitrequest,
     output reg          readdatavalid,
     output reg  [31:0]  readdata,
+    // (line) a 4-dword read of one line: the whole line, in the cycle before its first beat (the beats follow as always)
+    output              line_v,
+    output      [127:0] line_d,
 
     // ---- MIG side
     input               ui_clk,
@@ -132,13 +139,29 @@ reg          w1_v, w2_v;
 reg [LW-1:0] w1_line, w2_line;
 reg [127:0]  w1_data, w2_data;
 reg [15:0]   w1_be, w2_be;
-wire         wpend = w1_v || w2_v;
+reg          w2_fill;                           // stage 2 holds a line fetched ahead (its data: the response FIFO's head)
+reg          w2_conf, w2_force;                 // stage 2's write read its tag while a fill replaced it (the old tag): it hits only
+                                                // if it is to the line just filled (w2_force)
+// ---- fetch ahead (PF): after an L2 miss, and after the first use of the line fetched ahead last, the next line (in the
+// same 4 KB page, not in the L2, not in the open combining line) is read as well, one at a time, behind the read that
+// asked for it. Its data goes into the L2 through stage 2 of the write pipeline. A write to the line while it is on its
+// way drops it (pf_bad). A read of the line on its way takes it over (S_L2CHK, pf_same) instead of asking again.
+localparam P_IDLE = 3'd0, P_LOOK = 3'd1, P_CHK = 3'd2, P_CMD = 3'd3,
+           P_OUT  = 3'd4,                       // asked for; the read before it is still to come
+           P_NEXT = 3'd5;                       // the response FIFO's next line
+reg [2:0]    p_st;
+reg [LW-1:0] pf_line;
+reg          pf_want, pf_bad, pf_fresh, pf_rdy, pf_same;
+wire         wpend = w1_v || w2_v || pf_rdy;
 
 wire        cmd_full, resp_empty;
 wire [127:0] resp_data;
 reg          cmd_push;
 reg [CW-1:0] cmd_word;
-wire         resp_pop = (state == S_RWAIT) && !resp_empty;
+wire         rw_take  = (state == S_RWAIT) && !resp_empty && p_st != P_NEXT && !w2_fill;    // the read's own line
+wire         resp_pop = rw_take || w2_fill;
+wire         pf_inj   = pf_rdy && !w1_v && state != S_L2RD && state != S_L2CHK;     // -> stage 2 (pf_rdy holds new reads)
+wire         pf_push  = p_st == P_CMD && (state == S_RWAIT || state == S_RDATA) && !cmd_full;
 
 wire [2:0]    n_beats = (burstcount == 3'd0) ? 3'd1 : burstcount;
 wire [2:0]    s_slot  = { 1'b0, address[3:2] };
@@ -157,6 +180,8 @@ wire wc_open_new = state == S_IDLE && single_w && wc_en && (!wc_open || wc_push)
 wire idle_take = wc_hit || wc_open_new || (!wc_go && !(read && wpend));
 wire l2_able   = L2 && !a_line[LW-1] && !spans;  // a read the cache can serve
 
+assign line_v = state == S_RDATA && left == 3'd4 && !two;
+assign line_d = buf_data[127:0];
 assign waitrequest = !((state == S_IDLE && idle_take) || state == S_WBEAT);
 
 always @* begin
@@ -168,6 +193,7 @@ always @* begin
         S_WPUSH1: begin cmd_push = !cmd_full; cmd_word = { 1'b1, line0 + 1'b1, buf_data[255:128], ~buf_be[31:16] }; end
         S_RCMD0:  begin cmd_push = !cmd_full; cmd_word = { 1'b0, line0,        128'd0,            16'hFFFF       }; end
         S_RCMD1:  begin cmd_push = !cmd_full; cmd_word = { 1'b0, line0 + 1'b1, 128'd0,            16'hFFFF       }; end
+        S_RWAIT, S_RDATA: begin cmd_push = pf_push; cmd_word = { 1'b0, pf_line, 128'd0,       16'hFFFF       }; end
         default: ;
     endcase
 end
@@ -213,7 +239,12 @@ always @(posedge clk) begin
     end else begin
         readdatavalid <= 1'b0;
         case (state)
-            S_IDLE: if (idle_take && !wc_hit && !wc_open_new) begin
+            S_IDLE: begin
+            // (sys100 G4) the line buffer takes the bus's data in every idle cycle, taken or not, in all four places of the
+            // first line (buf_be picks): the address compares were its enable (-0.45 at 100 MHz). Nothing reads it in S_IDLE
+            buf_data[127:0] <= { 4{ writedata } };
+            buf_be <= { 28'd0, byteenable } << (s_slot * 4);          // clears the other slots
+            if (idle_take && !wc_hit && !wc_open_new) begin
                 line0 <= a_line;
                 l0x   <= {NQ{a_line[IB-1:0]}};
                 two   <= spans;
@@ -226,10 +257,9 @@ always @(posedge clk) begin
                     fill  <= 1'b0;
                     state <= l2_able ? S_L2RD : S_RCMD0;
                 end else if (write) begin
-                    buf_data[s_slot*32 +: 32] <= writedata;
-                    buf_be <= { 28'd0, byteenable } << (s_slot * 4);  // clears the other slots
                     state  <= (n_beats == 3'd1) ? S_WPUSH0 : S_WBEAT;
                 end
+            end
             end
             S_WBEAT: if (write) begin
                 put_beat(pos);
@@ -251,10 +281,10 @@ always @(posedge clk) begin
                 if (l2_tq == { 1'b1, line0[LW-2:IB] }) state <= S_RDATA;
                 else begin
                     fill  <= 1'b1;
-                    state <= S_RCMD0;
+                    state <= pf_same ? S_RWAIT : S_RCMD0;       // (on its way already: wait for it)
                 end
             end
-            S_RWAIT: if (!resp_empty) begin
+            S_RWAIT: if (rw_take) begin
                 if (!got) buf_data[127:0]   <= resp_data;
                 else      buf_data[255:128] <= resp_data;
                 got <= 1'b1;
@@ -278,7 +308,8 @@ wire [LW-1:0] w_line  = (state == S_WBEAT) ? line0 + pos[2] : a_line;
 wire [1:0]    w_slot  = (state == S_WBEAT) ? pos[1:0] : address[3:2];
 
 // the line a fill writes (S_RWAIT, single-line read)
-wire fill_we = (state == S_RWAIT) && !resp_empty && fill;
+wire fill_we = rw_take && fill;
+wire l2_same = l2_tq == { 1'b1, line0[LW-2:IB] };
 
 always @(posedge clk) begin
     l2_hit  <= state == S_L2CHK &&  (l2_tq == { 1'b1, line0[LW-2:IB] });
@@ -287,6 +318,7 @@ always @(posedge clk) begin
         clr  <= 0;
         w1_v <= 1'b0;
         w2_v <= 1'b0;
+        w2_fill <= 1'b0; w2_conf <= 1'b0; w2_force <= 1'b0;
     end else begin
         if (state == S_CLEAR && !clr[IB]) clr <= clr + 1'b1;
         // stage 1: the tag of the written line is read
@@ -295,19 +327,55 @@ always @(posedge clk) begin
         w1_data <= { 4{writedata} };
         w1_be   <= { 12'd0, byteenable } << (w_slot * 4);
         // stage 2: compare, write the bytes on a hit
-        w2_v    <= w1_v;
-        w2_line <= w1_line;
+        w2_v    <= w1_v || pf_inj;
+        w2_line <= pf_inj ? pf_line : w1_line;
+        w2_fill <= pf_inj;
+        w2_conf  <= w2_fill && !pf_bad && w1_line[IB-1:0] == w2_line[IB-1:0];
+        w2_force <= w1_line[LW-2:IB] == w2_line[LW-2:IB];
         w2_data <= w1_data;
         w2_be   <= w1_be;
     end
 end
 
+// fetch ahead
+always @(posedge clk) begin
+    if (!rst_n) begin
+        p_st <= P_IDLE; pf_want <= 1'b0; pf_bad <= 1'b0; pf_fresh <= 1'b0; pf_rdy <= 1'b0; pf_same <= 1'b0;
+    end else begin
+        pf_rdy  <= p_st == P_NEXT && !resp_empty && !pf_inj && !w2_fill && state != S_L2RD && state != S_L2CHK;
+        // (used in S_L2CHK) the read's line is on its way, or has come and waits in the response FIFO (pf_rdy: it can not
+        // go into the L2 in S_L2RD / S_L2CHK, so S_RWAIT finds it there). Until 26 Dec 2026 pf_rdy was excluded: a read taken
+        // in the clock the line came in asked the DDR3 for it a second time
+        pf_same <= p_st == P_NEXT && !pf_bad && line0 == pf_line;
+        if (w1_v && w1_line == pf_line) pf_bad <= 1'b1;
+        if (state == S_L2CHK) pf_want <= PF && !(&line0[7:0]) && (!l2_same || (pf_fresh && line0 == pf_line));
+        else if (state == S_IDLE) pf_want <= 1'b0;
+        case (p_st)
+            P_IDLE: if (pf_want && !w2_fill && (state == S_RCMD0 || state == S_RWAIT || state == S_RDATA)) begin
+                pf_want  <= 1'b0;
+                pf_line  <= { line0[LW-1:8], line0[7:0] + 8'd1 };
+                pf_bad   <= 1'b0;
+                pf_fresh <= 1'b0;
+                p_st     <= P_LOOK;
+            end
+            P_LOOK: p_st <= P_CHK;                                                  // (the tag is read now)
+            P_CHK:  p_st <= (l2_tq == { 1'b1, pf_line[LW-2:IB] } || (wc_open && wc_line == pf_line)) ? P_IDLE : P_CMD;
+            P_CMD:  if (pf_push) p_st <= (state == S_RDATA || rw_take) ? P_NEXT : P_OUT;
+                    else if (state == S_IDLE) p_st <= P_IDLE;                       // (too late: not now)
+            P_OUT:  if (rw_take) p_st <= P_NEXT;
+            P_NEXT: if (pf_inj) begin p_st <= P_IDLE; pf_fresh <= !pf_bad; end
+                    else if (state == S_L2CHK && !l2_same && pf_same) p_st <= P_IDLE;   // taken over by the read
+            default: p_st <= P_IDLE;
+        endcase
+    end
+end
+
 // tag RAM: one write port (clear, fill), one registered read port (a read lookup, or
 // stage 1 of a write) - the simple dual-port block RAM template
-wire          t_we = (state == S_CLEAR) || fill_we;
-wire [IB-1:0] t_wa = (state == S_CLEAR) ? clr[IB-1:0] : line0[IB-1:0];
-wire [TB:0]   t_wd = (state == S_CLEAR) ? {(TB+1){1'b0}} : { 1'b1, line0[LW-2:IB] };
-wire [IB-1:0] t_ra = w1_v ? w1_line[IB-1:0] : line0[IB-1:0];
+wire          t_we = (state == S_CLEAR) || fill_we || (w2_fill && !pf_bad);
+wire [IB-1:0] t_wa = (state == S_CLEAR) ? clr[IB-1:0] : w2_fill ? w2_line[IB-1:0] : line0[IB-1:0];
+wire [TB:0]   t_wd = (state == S_CLEAR) ? {(TB+1){1'b0}} : { 1'b1, w2_fill ? w2_line[LW-2:IB] : line0[LW-2:IB] };
+wire [IB-1:0] t_ra = w1_v ? w1_line[IB-1:0] : p_st == P_LOOK ? pf_line[IB-1:0] : line0[IB-1:0];
 always @(posedge clk) begin
     if (t_we) l2_tag[t_wa] <= t_wd;
 end
@@ -316,10 +384,10 @@ always @(posedge clk) begin
 end
 
 // data RAM: byte-write port (write hit or fill), one read port
-wire          w2_hit = w2_v && l2_tq == { 1'b1, w2_line[LW-2:IB] };
+wire          w2_hit = w2_v && (w2_fill ? !pf_bad : (w2_conf ? w2_force : l2_tq == { 1'b1, w2_line[LW-2:IB] }));
 wire          d_we   = w2_hit || fill_we;
-wire [127:0]  d_wd   = fill_we ? resp_data     : w2_data;
-wire [15:0]   d_be   = fill_we ? 16'hFFFF      : w2_be;
+wire [127:0]  d_wd   = (fill_we || w2_fill) ? resp_data : w2_data;
+wire [15:0]   d_be   = (fill_we || w2_fill) ? 16'hFFFF  : w2_be;
 genvar gq;
 generate for (gq = 0; gq < NQ; gq = gq + 1) begin : g_l2q
     (* ram_style = "block" *) reg [31:0] l2_data [0:(1 << IB) - 1];
@@ -369,18 +437,34 @@ wire          cmd_empty;
 wire [CW-1:0] cmd_head;
 wire          cmd_pop;
 
+`ifdef DDR1CLK
+// one clock, one reset for both sides: u_rst (it waits for a write the controller has half of)
+sync_fifo #(.WIDTH(CW), .ABITS(4)) cmd_fifo (
+    .clk(clk), .rst(u_rst), .wr_en(cmd_push), .wr_data(cmd_word), .full(cmd_full),
+    .rd_en(cmd_pop), .rd_data(cmd_head), .empty(cmd_empty)
+);
+`else
 async_fifo #(.WIDTH(CW), .ABITS(4)`ifdef BRIDGE_BRAM , .BRAM(1)`endif) cmd_fifo (
     .wr_clk (clk),     .wr_rst(!rst_n), .wr_en(cmd_push), .wr_data(cmd_word), .full(cmd_full),
     .rd_clk (ui_clk),  .rd_rst(u_rst),  .rd_en(cmd_pop),  .rd_data(cmd_head), .empty(cmd_empty)
 );
 
+`endif
+
 wire rd_to_sc;                                  // head of the tag FIFO: this read is the scanout's
 wire sys_resp_keep;                             // a system read's data, not one from before a reset
+`ifdef DDR1CLK
+sync_fifo #(.WIDTH(128), .ABITS(2)) resp_fifo (
+    .clk(clk), .rst(u_rst || !rst_n), .wr_en(app_rd_data_valid && !rd_to_sc && sys_resp_keep), .wr_data(app_rd_data), .full(),
+    .rd_en(resp_pop), .rd_data(resp_data), .empty(resp_empty)
+);
+`else
 async_fifo #(.WIDTH(128), .ABITS(2)`ifdef BRIDGE_BRAM , .BRAM(1)`endif) resp_fifo (
     .wr_clk (ui_clk),  .wr_rst(u_rst),  .wr_en(app_rd_data_valid && !rd_to_sc && sys_resp_keep), .wr_data(app_rd_data), .full(),
     .rd_clk (clk),     .rd_rst(!rst_n), .rd_en(resp_pop),          .rd_data(resp_data),   .empty(resp_empty)
 );
-// At most two reads are outstanding (the system side waits for them), so the
+`endif
+// At most three reads are outstanding (a read's one or two lines, one fetched ahead), so the
 // response FIFO can never overflow.
 
 // ================================================================ MIG side
@@ -389,7 +473,9 @@ wire [LW-1:0] h_line = cmd_head[CW-2 -: LW];
 
 // Scanout grant: only between system commands (nothing of the head issued yet).
 wire grant_sc = sc_req && !cmd_sent && !data_sent;
-wire b_en     = !cmd_empty && !cmd_sent && !grant_sc;
+// (a reset: a half not taken yet starts only if the other one was - the write is then finished before u_rst; a half taken
+// in the cycle u_rst clears cmd_sent / data_sent left the MIG one half ahead, and every later write got the data before it)
+wire b_en     = !cmd_empty && !cmd_sent && !grant_sc && !(sys_ui && !data_sent);
 wire cmd_ok  = cmd_sent  || (b_en && app_rdy);
 wire data_ok = data_sent || (app_wdf_wren && app_wdf_rdy);
 
@@ -398,12 +484,12 @@ assign app_cmd      = (grant_sc || !h_we) ? 3'b001 : 3'b000;
 assign app_en       = grant_sc || b_en;
 assign app_wdf_data = cmd_head[16 +: 128];
 assign app_wdf_mask = cmd_head[15:0];
-assign app_wdf_wren = !cmd_empty && h_we && !data_sent && !grant_sc;
+assign app_wdf_wren = !cmd_empty && h_we && !data_sent && !grant_sc && !(sys_ui && !cmd_sent);
 assign app_wdf_end  = app_wdf_wren;
 assign cmd_pop      = !cmd_empty && cmd_ok && (!h_we || data_ok);
 assign sc_ack       = grant_sc && app_rdy;
 
-// Read owner tags, in command order (1 = scanout). Reads outstanding: <= 2 system +
+// Read owner tags, in command order (1 = scanout). Reads outstanding: <= 3 system +
 // the scanout's FIFO room (<= 128), so 256 entries never overflow.
 (* ram_style = "distributed" *) reg tag [0:255];       // (LUT-RAM: was a 256-bit vector = 256 FFs + a 256:1 mux)
 reg [7:0]   tag_wr, tag_rd;

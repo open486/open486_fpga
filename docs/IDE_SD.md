@@ -119,7 +119,8 @@ only the BIOS turns it on (Setup can leave it off).
   flag 1: the file's name was longer than 64 characters and was cut), 17 the size in 2048-byte sectors, 18 the lead-out
   as `{ M, S, F }`, 19-31 spare. RAM: 4 KB at 32 discs (one RAMB36), 8 KB at 64, 16 KB at 128.
 - Port **8898h / 889Ch** (dword): write 8898h = `{ lock (31), region (17-16: 0 extents, 1 table, 2 control), pointer
-  (15-0, dwords) }`; 889Ch reads / writes the pointed dword (regions 0, 1 move the pointer on; an extent is two
+  (15-0, dwords) }` (also region 3 the track pool, docs/CDROM_AUDIO.md; with FLOPPY 4 the block buffer and 5 its
+  control, docs/FLOPPY.md; status bit 25 = FLOPPY); 889Ch reads / writes the pointed dword (regions 0, 1 move the pointer on; an extent is two
   dwords, image block then card block, stored on the second). Control (write): bit 0 on, bit 1 load disc bits 15-8,
   bit 2 no disc, bit 3 the tables are complete (step 3: the disc menu may use them; any later extent / table write
   clears it). Read 8898h: `{ locked, on, disc present, changed, tables complete, 00, loading, the disc's index (FFh
@@ -202,6 +203,21 @@ pc_soc:
 4. Board: boot Windows; a DOS / Windows file-copy-and-compare test; CrystalMark disk.
 
 ## Log
+
+### 26 Dec 2026 (floppy, CD fixes, 100 MHz)
+
+- **CD images of 1 GiB and more read wrong data** (since the drive exists): the lookup kept 19 bits of the sector, so sector
+  80000h and up wrapped to the disc's start (no error), or a read near the wrap failed with 5/64h. The lookup, its relative
+  sector and the track's size have 21 bits now (4 GiB, FAT32's limit). Audio positions stay 19 bits (a CD's length).
+  `tb_atapi.v` section 16b reads a disc of 90000h sectors over the wrap; the old ide_sd fails it.
+- **CD audio beside the hard disk**: a disk command that opened its card stream while the audio's turn was ending could hang
+  or lose the stream. K_CARD waits for the end of the turn, K_ROPEN closes a stream it finds (2 of 10 seeds failed before).
+- The floppy images' block buffer and its turn at the card (docs/FLOPPY.md).
+- LUTs (docs/LUT_AUDIT.md): the settable first block (mgmt registers 6 and 7) is gone, writes to them are ignored.
+- 100 MHz: the track lookup compares registers (`pw_q`, `pw_end`) in its second clock, READ's range check is registered
+  (C_DEC takes two clocks), "parked" is used a clock late by the audio's and the floppy's turns (`sdp_q`; safe because the
+  limit stands still then), READ TOC's pool address no longer passes the raw sector jump. Each has a check that prints
+  `[ide] ERROR` in simulation.
 
 ### 11 Dec 2026 (85 MHz timing)
 

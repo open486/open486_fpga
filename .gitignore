@@ -31,3 +31,5 @@ sim/fpu_cpu/x87*/rom.S
 sim/fpu_cpu/x87*/blob.bin
 __pycache__/
 *.pyc
+**/build_cda/
+sim/*/build_*/

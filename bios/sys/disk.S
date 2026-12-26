@@ -978,8 +978,13 @@ hd_table:
         .word   hd_ok, hd_ext_params                                                        # 47-48
         .text
 
-# ---------------------------------------------------------------- floppy: no drives
+# ---------------------------------------------------------------- floppy: drive A: (floppy.S), or no drives
 fd_handler:
+        cmp     byte ptr fs:[E_FD_STAT], 2
+        jne     0f
+        test    dl, dl
+        jz      fd_int13
+0:
         cmp     ah, 0x00                # reset: fine
         je      1f
         cmp     ah, 0x15                # type: no drive
@@ -991,6 +996,9 @@ fd_handler:
         mov     [bp + F_CX], ax
         mov     [bp + F_DX], ax
         mov     [bp + F_DI], ax
+        cmp     byte ptr fs:[E_FD_STAT], 2      # (drive 01h: DL = how many there are)
+        jne     1f
+        mov     byte ptr [bp + F_DL], 1
 1:      mov     byte ptr [bp + F_AH], 0
         and     word ptr [bp + F_FL], 0xFFFE
         jmp     3f

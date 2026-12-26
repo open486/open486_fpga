@@ -146,7 +146,13 @@ set sys75 [expr {[llength $sysclk] == 1}]
 set cpu586 [expr {[info exists ::env(DEFINES)] && [lsearch -exact [split $::env(DEFINES)] CPU586] >= 0}]
 if {$cpu586 && !([info exists ::env(DEFINES)] && [lsearch -exact [split $::env(DEFINES)] CORE3] >= 0)} { error "DEFINES: CPU586 needs CORE3" }
 puts "CPU: [expr {$cpu586 ? {Pentium (CPU586: family 5 model 2 stepping C)} : {486}}][expr {[llength $sysclk] ? ", clock [lindex $sysclk 0]" : ""}]"
-if {$sys75} {
+# DDR1CLK (SYS100 + DDR3_LITE): the CPU / system clock is the DDR3 controller's (LiteDRAM's PLL): same-clock paths, all timed
+# normally - no datapath-only limits between clk_sys / clk_cpu and clk_ui (they would lift the clock's own requirement)
+set ddr1clk [expr {[info exists ::env(DEFINES)] && [lsearch -exact [split $::env(DEFINES)] DDR1CLK] >= 0}]
+if {$ddr1clk && !($sysclk eq "SYS100" && $ddr3_lite)} { error "DEFINES: DDR1CLK needs SYS100 and DDR3_LITE" }
+if {$ddr1clk} {
+    puts $fh {set clk_sys [get_clocks -of_objects [get_pins ddr_lite/PLLE2_ADV/CLKOUT1]]}
+} elseif {$sys75} {
     puts $fh {set clk_sys [get_clocks -of_objects [get_pins pll_c/CLKOUT0]]}
 } else {
     puts $fh {set clk_sys [get_clocks -of_objects [get_pins mmcm/CLKOUT1]]}
@@ -154,7 +160,9 @@ if {$sys75} {
 puts $fh {set clk_vga [get_clocks -of_objects [get_pins {mmcm_v/CLKOUT0 mmcm_v/CLKOUT1}]]}
 # The two pixel clocks meet at the BUFGMUX; only one drives the VGA logic at a time.
 puts $fh {set_clock_groups -physically_exclusive -group [get_clocks -of_objects [get_pins mmcm_v/CLKOUT0]] -group [get_clocks -of_objects [get_pins mmcm_v/CLKOUT1]]}
-if {$ddr3_lite} {
+if {$ddr1clk} {
+    puts $fh {set clk_ui  $clk_sys}
+} elseif {$ddr3_lite} {
     # (DDR3_LITE: ui_clk is LiteDRAM's sys_clk, from its PLL fed by the board clock)
     puts $fh {set clk_ui  [get_clocks -of_objects [get_nets ui_clk]]}
 } else {
@@ -173,8 +181,10 @@ puts $fh {set_clock_groups -physically_exclusive -group [get_clocks -of_objects 
 puts $fh {set_clock_groups -asynchronous -group [list $clk_s40 $clk_s67] -group [list $clk_sys $clk_ui $clk_usb [get_clocks -of_objects [get_pins mmcm_v/CLKOUT1]]]}
 # clk_sys <-> ui_clk: datapath-only limits instead of a false path, so the gray pointers
 # stay skew-bounded and the FIFO's LUT-RAM words arrive well before their pointers.
-puts $fh {set_max_delay -datapath_only 10.0 -from $clk_sys -to $clk_ui}
-puts $fh {set_max_delay -datapath_only 10.0 -from $clk_ui  -to $clk_sys}
+if {!$ddr1clk} {
+    puts $fh {set_max_delay -datapath_only 10.0 -from $clk_sys -to $clk_ui}
+    puts $fh {set_max_delay -datapath_only 10.0 -from $clk_ui  -to $clk_sys}
+}
 # CORE3: the CPU (pll_c CLKOUT0, 75 MHz) and the x87 FPU (pll_c CLKOUT1) in their own domains. Crossings:
 #   clk_cpu <-> clk_sys: c3_cross (two async FIFOs: gray pointers + 2-flop syncs, LUT-RAM words written >= 2 edges
 #                        before their pointer is seen), its reset synchronizer, the 2-flop level syncs (shutdown,
@@ -186,7 +196,7 @@ puts $fh {set_max_delay -datapath_only 10.0 -from $clk_ui  -to $clk_sys}
 # Datapath-only limits (skew-bounded gray pointers) between those; asynchronous to everything else.
 set core3 [expr {[info exists ::env(DEFINES)] && [lsearch -exact [split $::env(DEFINES)] CORE3] >= 0}]
 if {$core3} {
-    puts $fh {set clk_cpu [get_clocks -of_objects [get_pins pll_c/CLKOUT0]]}
+    if {$ddr1clk} { puts $fh {set clk_cpu $clk_sys} } else { puts $fh {set clk_cpu [get_clocks -of_objects [get_pins pll_c/CLKOUT0]]} }
     if {!$sys75} {
         # (SYS75: clk_sys is clk_cpu - same-clock paths, timed normally; its other limits are set above)
         puts $fh {set_max_delay -datapath_only 10.0 -from $clk_cpu -to $clk_sys}
@@ -238,6 +248,13 @@ synth_design -top arty_pc_top -part $part -directive $sdir {*}$vdefs \
     -include_dirs [list $root/hw/rtl/fpu $root/hw/rtl/fpu3 $root/hw/rtl/cpu/core2 $root/hw/rtl/cpu/core3]
 # Applied after synthesis: the MIG's clocks only exist once its netlist is linked in.
 read_xdc $out/async.xdc
+# (sys100 X1) c3_slow's ALU takes two clocks (its registers r_* hold from st 1 to st 10, where a_* are loaded). Not r_k / r_al / st.
+set slf [get_cells -hier -regexp {.*exec/slow/r_(op|sz|a|b|cnt|fin)_reg.*}]
+set slt [get_cells -hier -regexp {.*exec/slow/a_(lo|fl|fm)_reg.*}]
+puts "slow ALU two-clock path: [llength $slf] -> [llength $slt] registers"
+if {[llength $slf] < 60 || [llength $slt] < 30} { error "slow ALU registers not found" }
+set_multicycle_path 2 -setup -from $slf -to $slt
+set_multicycle_path 1 -hold  -from $slf -to $slt
 write_checkpoint -force post_synth.dcp
 report_utilization -file post_synth_util.rpt
 # SYNTH_ONLY (environment): stop here, with the utilization by module (measuring an area change: ~20 min, not ~1 h)
@@ -262,8 +279,14 @@ if {[info exists ::env(OPT_RESYNTH)] && $::env(OPT_RESYNTH) ne "" && $::env(OPT_
     opt_design -resynth_area
 }
 # PLACE_DIRECTIVE (environment): another placer strategy (e.g. when a build is a few slices short)
+# PLACE_OVER (ns, optional): the CPU clock gets that much extra setup uncertainty for the placement and the first physical
+# optimization, taken off again before the routing: the router lost 0.3-0.5 ns against the placer's estimate at 100 MHz
+set over [expr {[info exists ::env(PLACE_OVER)] ? $::env(PLACE_OVER) : ""}]
+set over_clk [expr {$ddr1clk ? [get_clocks -of_objects [get_pins ddr_lite/PLLE2_ADV/CLKOUT1]] : [get_clocks clk_cpu_unbuf]}]
+if {$over ne ""} { set_clock_uncertainty -setup $over $over_clk }
 place_design -directive [expr {[info exists ::env(PLACE_DIRECTIVE)] ? $::env(PLACE_DIRECTIVE) : "ExtraTimingOpt"}]
 phys_opt_design -directive AggressiveExplore
+if {$over ne ""} { set_clock_uncertainty -setup 0 $over_clk }
 route_design -directive AggressiveExplore
 phys_opt_design -directive AggressiveExplore
 write_checkpoint -force post_route.dcp

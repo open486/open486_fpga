@@ -50,6 +50,9 @@ module c3_fpu(
     input               vm,                 // EFLAGS.VM (E's image, sampled with e_go)
     input       [15:0]  cs_sel,
     input       [31:0]  cs_base,
+`ifdef PROFILE_WHY
+    output              why_mw,             // (PROFILE_WHY: c3_why) W waits for the FPU to catch up (FWAIT, x87 error check)
+`endif
     output              fp_hold,            // W waits (own_w)
     output              fp_mf,              // W faults with #MF
     output              fp_ld,              // W's FNSTSW AX takes the status word this cycle (fp_d)
@@ -139,6 +142,9 @@ function hfun(input isf, input [31:0] m, input sn, input fd, input ok, input go,
 endfunction
 reg         hr;
 assign      fp_hold = w_v && hr;
+`ifdef PROFILE_WHY
+assign      why_mw  = mwait;
+`endif
 
 wire        pushS  = wf && first && stp && ~snt && ~mwait && ~fp_mf && cf_ok && ~w_flt;
 wire        pushL  = cmt && wf && ~fwt && (ldp || (first && ~stp && ~axi));
@@ -402,6 +408,7 @@ reg         gap, pv, axl;
 reg  [31:0] pdat;
 reg  [15:0] axv;
 reg  [5:0]  started;
+reg         sn_new;                         // (snap64) something was started since the last snapshot
 reg  [1:0]  q;
 reg         sn_a1, sn_ack2;
 `C3_JIT(j_st, jit_st, 1, clk_fpu)     // (C3_JITTER) a START, a load piece, a CF entry, a store piece's acknowledge,
@@ -435,7 +442,7 @@ always @(posedge clk_fpu or negedge frn) begin
     if(!frn) begin
         wg1 <= 6'd0; wg2 <= 6'd0; rg1 <= 6'd0; rg2 <= 6'd0; cf_rp <= 6'd0; cf_rpg <= 6'd0; rf_wp <= 6'd0; rf_wpg <= 6'd0;
         h_v <= 1'b0; f_start <= 1'b0; f_abort <= 1'b0; f_dinv <= 1'b0; f_ack <= 1'b0; st <= S_I; k <= 5'd0; r_n <= 5'd0;
-        gap <= 1'b0; pv <= 1'b0; axl <= 1'b0; started <= 6'd0; q <= 2'd0; sn_req <= 1'b0; sn_d <= 23'd0;
+        gap <= 1'b0; pv <= 1'b0; axl <= 1'b0; started <= 6'd0; q <= 2'd0; sn_req <= 1'b0; sn_d <= 23'd0; sn_new <= 1'b0;
         c_opc <= 11'd0; c_op16 <= 1'b0; c_pm <= 1'b0; sn_a1 <= 1'b0; sn_ack2 <= 1'b0;
     end
     else begin
@@ -490,15 +497,20 @@ always @(posedge clk_fpu or negedge frn) begin
         // nothing pending - then all started instructions are done and the status word is final), so the one in
         // flight is never a stale intermediate state that would delay the next
         q <= quiet ? (q == 2'd3 ? q : q + 2'd1) : 2'd0;
+        // (snap64) sent for every instruction started since the last one, not when the count differs: it is 6 bits, and exactly
+        // 64 instructions without a quiet cycle and with the same status word gave the same snapshot - none was sent, and
+        // FNSTSW AX / FWAIT waited for good (the board, 23 Dec 2026). A START in the snapshot's own cycle: `started` in it is
+        // the count before it, so sn_new stays set
         // (C3_FPX_DIRECT: fpu3n's status word is final in its first idle cycle - its W updates it with the tag's
         //  busy bit - so no wait for a second one)
 `ifdef C3_FPX_DIRECT
-        if(sn_req == sn_ackx && quiet && ~j_sn && { started, status, &control[5:0] } != sn_d) begin
+        if(sn_req == sn_ackx && quiet && ~j_sn && (sn_new || { status, &control[5:0] } != sn_d[16:0])) begin
 `else
-        if(sn_req == sn_ackx && quiet && ~j_sn && q != 2'd0 && { started, status, &control[5:0] } != sn_d) begin
+        if(sn_req == sn_ackx && quiet && ~j_sn && q != 2'd0 && (sn_new || { status, &control[5:0] } != sn_d[16:0])) begin
 `endif
-            sn_d <= { started, status, &control[5:0] }; sn_req <= ~sn_req;
+            sn_d <= { started, status, &control[5:0] }; sn_req <= ~sn_req; sn_new <= 1'b0;
         end
+        if(go_st || go_ab) sn_new <= 1'b1;
     end
 end
 always @(posedge clk_fpu) if(rf_we) rf_mem[rf_wp[4:0]] <= rf_wd;

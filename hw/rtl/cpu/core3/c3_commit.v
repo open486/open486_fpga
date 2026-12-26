@@ -22,6 +22,7 @@ module c3_commit(
     output reg  [1:0]   bt_typ,             // 0 conditional, 1 JMP, 2 CALL, 3 RET
     output reg  [31:0]  bt_nxt, bt_tgt,
     input               x_exc,
+    input               x_lim, x_lss,       // (seglim) the access is outside its segment (#GP(0), SS: #SS(0))
     input       [25:0]  x_ev,               // (step 3) the exception: { trap, error code pushed, error code, vector }
     input               x_nost,             // (step 3) drop the store (an accessed bit already set)
     input       [15:0]  x_y,
@@ -29,6 +30,10 @@ module c3_commit(
     input       [37:0]  e_sc,
     input               e_slow,             // (step 3 paging) E's load: translation not good
     // stage control
+`ifdef PROFILE_WHY
+    output      [3:0]   wwy,                // (PROFILE_WHY: c3_why) what commits / why W waits
+    input               sq_pnd0,
+`endif
     output              own_w,
     output              ckpt,               // (step 3) the register checkpoint (c3_regs): an instruction / string element ends
     output              undo,
@@ -79,6 +84,7 @@ module c3_commit(
     input               wl_ok,              // the store's translation (c3_mem, registered as it entered W)
     input       [19:0]  wl_pg, wl_pg2,
     input               wl_smc,             // ... it writes within 512 bytes after the next instruction
+    input               st_smc,             // (alias) the store before wrote bytes already fetched: restart after this instruction
     output      [19:0]  w_spa, w_spa2,      // the store's physical page(s) for the queue
     output              wk_req,             // walk (c3_mem), level until wk_done
     output              wk_wr, wk_code, wk_two,
@@ -169,6 +175,7 @@ module c3_commit(
 `endif
 );
 reg  [`UW-1:0] w_u;
+wire        e_nrd  = e_slow || x_lim;       // E's load gave no value: no redirect from it
 reg  [31:0] w_res, w_spv, w_tgt, w_x;
 reg  [31:0] w_fl;
 reg         w_taken, w_exc;
@@ -204,9 +211,10 @@ wire        w_srs0  = w_smc || (w_st && wk_dn);
 // marks it pending (srs_p / smc_p): the restart comes when the instruction / element ends - after its LAST micro-op
 // to NXT, after a string element back to the instruction (it decides again from the registers)
 reg         srs_p, smc_p;
+wire        st_late = st_smc && ~flush;   // (a restart in this cycle drops those bytes anyway)
 wire        w_ck    = w_u[`U_LAST] || (w_taken && (cls == `C_STR || cls == `C_JCC)) || cls == `C_STR;
-wire        w_srs   = (w_srs0 || srs_p) && w_ck;
-wire        w_smcr  = (w_smc || smc_p) && w_ck;
+wire        w_srs   = (w_srs0 || srs_p || st_late) && w_ck;
+wire        w_smcr  = (w_smc || smc_p || st_late) && w_ck;
 assign wk_req  = wk_need && ~wk_dn && sq_n == 3'd0;
 `ifdef CPU586
 assign wk_wr   = w_st || (w_ldm && w_u[`U_SDB]);       // (CPU586) a write-intent load (CMPXCHG8B) walks as a write
@@ -323,6 +331,16 @@ wire        rs_mc   = w_u[`U_MC] || (w_cpf && rsu_lv);
 assign undo    = (w_rs && ~rs_mc) || w_flt;
 assign rsu_now = w_rs && rs_mc;             // (a microcoded micro-op's walk: restart there, nothing undone)
 
+`ifdef PROFILE_WHY
+wire        why_mw;
+// 0-2 a commit: a micro-op inside an instruction, an instruction's last one, an x87 instruction's last one; 3 / 4 the store
+// queue is full (4: an x87 store in it waits for its data); 5 I/O; 6 page walk; 7 a fault; 8 FNSTSW AX waits for the
+// status word; 9 FWAIT / the x87 error check; 10 the FPU's queue is full
+assign wwy = ~own_w ? (~w_end ? 4'd0 : cls == `C_FPU ? 4'd2 : 4'd1) :
+             (wk_need && ~(wk_dn && ~wk_f && ~w_rs)) ? 4'd6 : w_flt ? 4'd7 :
+             (w_io && ~io_dn) ? 4'd5 : (w_st && sq_n == 3'd4) ? (sq_pnd0 ? 4'd4 : 4'd3) : w_xwt ? 4'd7 :
+             w_imm[15] ? 4'd8 : why_mw ? 4'd9 : 4'd10;
+`endif
 // I/O
 wire        io_done;
 wire [31:0] io_rdata;
@@ -406,8 +424,8 @@ always @(posedge clk or negedge rst_n) begin
         if(cmt && w_end) tf0 <= w_fl[8];
         if(cmt && w_end) intf <= 1'b0; else if(cmt && clrtf) intf <= 1'b1;
         if(db_tk) dr6[14] <= 1'b1;
-        flush <= int_tk || db_tk || int_hlt || (e_go && x_rd && ~e_slow) || (cmt && w_hser) || w_rs || (cmt && w_srs) || w_flt || rp_fix;
-        rs_dfw <= e_go && x_rd && ~e_slow && ~rp_fix;
+        flush <= int_tk || db_tk || int_hlt || (e_go && x_rd && ~e_nrd) || (cmt && w_hser) || w_rs || (cmt && w_srs) || w_flt || rp_fix;
+        rs_dfw <= e_go && x_rd && ~e_nrd && ~rp_fix;
         ev_go <= w_flt || ev_rs || int_tk || int_hlt || db_tk;
         // (a code page walk (C_PFC) before the restarted micro-op committed again: the same restart point)
         rsu <= rsu_now; if(w_rs && w_u[`U_MC]) rsu_a <= w_u[`U_UA];
@@ -429,13 +447,13 @@ always @(posedge clk or negedge rst_n) begin
             if(pf_now) cr2 <= wk_cr2;
         end
         else if(cmt && w_end && ~int_tk && ~db_tk) ev_pend <= 1'b0;
-        rs_eip <= (e_go && x_rd && ~e_slow) ? x_rdt : w_rs ? w_u[`U_NXT] - { 28'd0, w_u[`U_ILEN] } :
+        rs_eip <= (e_go && x_rd && ~e_nrd) ? x_rdt : w_rs ? w_u[`U_NXT] - { 28'd0, w_u[`U_ILEN] } :
                   (w_srs && ~w_u[`U_LAST] && ~w_taken) ? w_u[`U_NXT] - { 28'd0, w_u[`U_ILEN] } :
                   (is_fj || w_taken) ? w_tgt : w_u[`U_NXT];   // (a taken jump made serializing: step 3)
         if(rp_fix) rs_eip <= w_u[`U_NXT];
         if(e_go) w_v <= 1'b1; else if(cmt || w_rs || w_flt) w_v <= 1'b0;
         // (step 4) BTB training: a near jump of the table (not microcode) committed
-        bt_v   <= cmt && ~w_u[`U_MC] && (cls == `C_JCC || cls == `C_JMP || cls == `C_CALL || cls == `C_RET || cls == `C_LOOP);
+        bt_v   <= cmt && (~w_u[`U_MC] || cls == `C_CALL) && (cls == `C_JCC || cls == `C_JMP || cls == `C_CALL || cls == `C_RET || cls == `C_LOOP);
         bt_tk  <= w_taken;
         bt_typ <= (cls == `C_JCC || cls == `C_LOOP) ? 2'd0 : cls == `C_JMP ? 2'd1 : cls == `C_CALL ? 2'd2 : 2'd3;
         bt_nxt <= w_u[`U_NXT]; bt_tgt <= w_tgt;
@@ -444,7 +462,7 @@ always @(posedge clk or negedge rst_n) begin
         cacheinv <= cmt && cls == `C_INVLPG && w_u[`U_OP] == 5'd1;
         smc_rs <= cmt && w_smcr;
         if(w_rs || w_flt || (cmt && w_ck)) begin srs_p <= 1'b0; smc_p <= 1'b0; end
-        else if(cmt) begin if(w_srs0) srs_p <= 1'b1; if(w_smc) smc_p <= 1'b1; end
+        else begin if((cmt && w_srs0) || st_late) srs_p <= 1'b1; if((cmt && w_smc) || st_late) smc_p <= 1'b1; end
         if(wk_done && wk_need) begin wk_dn <= 1'b1; wk_f <= wk_flt; wk_rpa <= wk_pa; wk_rpa2 <= wk_pa2; end
         else if(cmt || w_rs || w_flt) wk_dn <= 1'b0;
         // ---- end step 3 ----
@@ -489,11 +507,13 @@ always @(posedge clk) if(rst_n && cmt && w_end && ~db_tk) rp_cnt <= rp_cnt + 64'
 `endif
 always @(posedge clk) begin
     if(cmt && cls == `C_INVLPG) tlbinv_a <= w_lin;                                        // (step 3)
-    if(e_go) begin w_slow <= e_slow; w_cross <= { 1'b0, e_lin[11:0] } + { 9'd0, e_u[`U_MLEN] } > 13'h1000; end   // (step 3)
+    if(e_go) begin w_slow <= e_slow && ~x_lim; w_cross <= { 1'b0, e_lin[11:0] } + { 9'd0, e_u[`U_MLEN] } > 13'h1000; end   // (step 3)
 end
 always @(posedge clk) if(e_go) begin
     w_u <= e_u; w_res <= rp_esp_e ? { 16'd0, x_res[15:0] } : x_res; w_sd <= x_sd; w_fl <= x_fl; w_taken <= x_taken; w_tgt <= x_tgt; w_x <= x_x; w_y <= x_y;
-    w_ld <= x_ld; w_lin <= e_lin; w_spv <= e_spv; w_sc <= e_sc; w_exc <= x_exc; w_ev <= x_ev; w_nost <= x_nost;
+    w_ld <= x_ld; w_lin <= e_lin; w_spv <= e_spv; w_sc <= e_sc; w_nost <= x_nost || x_lim;
+    // (seglim) before a page fault (no walk: w_slow, w_nost) and before what E found in the loaded value
+    w_exc <= x_exc || x_lim; w_ev <= x_lim ? { 2'b01, 16'd0, x_lss ? 8'd12 : 8'd13 } : x_ev;
 end
 else if(io_done && cls == `C_IN) w_res <= merge(w_x, io_rdata, w_u[`U_SZ]);    // (IN: W's result arrives here)
 else if(fp_ld) begin w_res <= { eax[31:16], fp_d[15:0] }; w_nost <= fp_skip; end   // (step 5: FNSTSW AX)
@@ -520,6 +540,10 @@ always @(posedge clk or negedge rst_n)
 
 // ---- build step 5: the x87 interface (the FPU in its own clock domain) ----
 c3_fpu fpu(
+`ifdef PROFILE_WHY
+    .why_mw(why_mw),
+`endif
+    
 `ifdef DEBUG_SNAP
            .dg_fp(dg_fp),
 `endif
@@ -534,9 +558,9 @@ c3_fpu fpu(
 `ifdef DEBUG_SNAP
 // debug snapshot records (c3_dbg): W's events, registered (loads only: nothing here feeds W's own decisions)
 // (winfix) restart events for the trail: W's flush and its EIP (rs_eip's select), a non-jump micro-op with PT in E
-wire        flush_d = int_tk || db_tk || int_hlt || (e_go && x_rd && ~e_slow) || (cmt && w_hser) || w_rs || (cmt && w_srs) || w_flt;
+wire        flush_d = int_tk || db_tk || int_hlt || (e_go && x_rd && ~e_nrd) || (cmt && w_hser) || w_rs || (cmt && w_srs) || w_flt;
 wire        dg_npt  = e_go && e_u[`U_PT] && e_cls != `C_JCC && e_cls != `C_JMP && e_cls != `C_CALL && e_cls != `C_RET && e_cls != `C_LOOP;
-wire [31:0] rs_nx   = (e_go && x_rd && ~e_slow) ? x_rdt : w_rs ? w_u[`U_NXT] - { 28'd0, w_u[`U_ILEN] } :
+wire [31:0] rs_nx   = (e_go && x_rd && ~e_nrd) ? x_rdt : w_rs ? w_u[`U_NXT] - { 28'd0, w_u[`U_ILEN] } :
                       (w_srs && ~w_u[`U_LAST] && ~w_taken) ? w_u[`U_NXT] - { 28'd0, w_u[`U_ILEN] } :
                       (is_fj || w_taken) ? w_tgt : w_u[`U_NXT];
 always @(posedge clk)
@@ -562,7 +586,7 @@ always @(posedge clk) begin
     dg_ca   <= w_lin;
     dg_sd   <= w_sd;
     dg_rv   <= rst_n && (flush_d || dg_npt);
-    dg_rf   <= { int_tk || db_tk || int_hlt, e_go && x_rd && ~e_slow, cmt && w_hser, w_rs, cmt && w_srs, w_flt,
+    dg_rf   <= { int_tk || db_tk || int_hlt, e_go && x_rd && ~e_nrd, cmt && w_hser, w_rs, cmt && w_srs, w_flt,
                  e_go && e_u[`U_PT], e_go && x_taken, e_go && e_slow, dg_npt };
     dg_re   <= flush_d ? rs_nx : e_u[`U_PTG];
     dg_rx   <= e_u[`U_NXT];

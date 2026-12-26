@@ -299,7 +299,10 @@ el_off: test    byte ptr fs:[E_EL_ACT], 2
         cmp     al, 4
         je      1f
         and     byte ptr ds:[B_EQUIP], 0xFE
-        mov     ax, offset floppy_params
+        cmp     byte ptr fs:[E_FD_STAT], 2      # (our own drive A: is there again)
+        jne     2f
+        or      byte ptr ds:[B_EQUIP], 0x01
+2:      mov     ax, offset floppy_params
 el_v1e: push    ds                              # INT 1Eh -> F000:AX
         push    0
         pop     ds

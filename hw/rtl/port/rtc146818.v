@@ -28,12 +28,11 @@ module rtc146818 #(
 
 // ---------------------------------------------------------------- 32.768 kHz time base, divider chain
 localparam [31:0] F = 32768;
-reg [31:0] acc;
+reg signed [28:0] acc;                          // (-CLK_HZ .. F: one adder; its sign says a tick is due)
 reg        tick;
 always @(posedge clk) begin
-    if (!rst_n) begin acc <= 32'd0; tick <= 1'b0; end
-    else if (acc + F >= CLK_HZ) begin acc <= acc + F - CLK_HZ; tick <= 1'b1; end
-    else begin acc <= acc + F; tick <= 1'b0; end
+    if (!rst_n) begin acc <= 29'sd0; tick <= 1'b0; end
+    else begin acc <= acc + (acc[28] ? $signed(F[28:0]) : $signed(F[28:0] - CLK_HZ[28:0])); tick <= !acc[28]; end
 end
 
 reg  [7:0] ram [0:127];                         // CMOS (00h-09h, 32h: the clock; 0Ah-0Dh are the registers below)

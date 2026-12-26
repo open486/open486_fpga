@@ -53,6 +53,13 @@ bash tools/core3/lsrun.sh -j "$J" -w "$out/w" pm32 "${L[@]}" > "$out/raw.txt"
         [ -n "$r" ] || r="NO RESULT (see $out/raw.txt)"
         case "$f" in "$out/gen/storm_"*) echo "storm ${n##*_}: $r";; "$out/gen/x87sys_"*) echo "x87sys ${n##*_}: $r";; "$out/gen/"*) echo "$m ${n##*_}: $r";; *) echo "$n.S $m: $r";; esac
     done
+    # (seglim) the self-checking tests marked "Regression: yes" (QEMU is no reference for them)
+    for f in $(grep -l "^# Self-checking simulation test.*Regression: yes" tools/lockstep/directed/*.S); do
+        n=$(basename "${f%.S}")
+        r=$(MAXC=3000000 bash tools/core3/selfchk_run.sh "$f" "$out/w/$n" ${PLUSARGS:-} | tail -n 1)
+        [ "$r" = PASS ] && r="MATCH (self-checking: PASS)"
+        echo "$n.S self: $r"
+    done
 } | tee "$out/reg.txt"
-echo "$(grep -c ': MATCH' "$out/reg.txt") of ${#L[@]} MATCH"
+echo "$(grep -c ': MATCH' "$out/reg.txt") of $(wc -l < "$out/reg.txt") MATCH"
 echo REG_DONE

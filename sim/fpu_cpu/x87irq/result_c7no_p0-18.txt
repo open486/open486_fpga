@@ -1,0 +1,30 @@
+reference CW 027F: hash 58627DDC host 58627DDC ok
+reference CW 037F: hash 1543ACA2 host 1543ACA2 ok
+reference CW 007F: hash AC4612DF host AC4612DF ok
+pass  0 v1 TS+#NM fnsave/frstor     CW 027F PIT  23: IRQ  7099  #NM  7098  (outside loop 4)  landed at  54 /  34 loop offsets  #NM on FWAIT 0  #PF 0 at 0  mismatches A 0 B 0
+pass  1 v1 TS+#NM fnsave/frstor     CW 027F PIT  31: IRQ   808  #NM   808  (outside loop 2)  landed at  47 /  33 loop offsets  #NM on FWAIT 0  #PF 0 at 0  mismatches A 0 B 0
+pass  2 v1 TS+#NM fnsave/frstor     CW 027F PIT  47: IRQ   289  #NM   289  (outside loop 2)  landed at  53 /  34 loop offsets  #NM on FWAIT 0  #PF 0 at 0  mismatches A 0 B 0
+pass  3 v1 TS+#NM fnsave/frstor     CW 027F PIT  71: IRQ   147  #NM   147  (outside loop 2)  landed at   9 /   9 loop offsets  #NM on FWAIT 0  #PF 0 at 0  mismatches A 0 B 0
+pass  4 v1 TS+#NM fnsave/frstor     CW 027F PIT 113: IRQ    79  #NM    79  (outside loop 2)  landed at  35 /  26 loop offsets  #NM on FWAIT 0  #PF 0 at 0  mismatches A 0 B 0
+pass  5 v2 TS+#NM fnstenv/fldenv    CW 027F PIT  29: IRQ   500  #NM   500  (outside loop 2)  landed at  53 /  36 loop offsets  #NM on FWAIT 0  #PF 0 at 0  mismatches A 0 B 0
+pass  6 v2 TS+#NM fnstenv/fldenv    CW 027F PIT  53: IRQ   187  #NM   187  (outside loop 2)  landed at  46 /  29 loop offsets  #NM on FWAIT 0  #PF 0 at 0  mismatches A 0 B 0
+pass  7 v2 TS+#NM fnstenv/fldenv    CW 027F PIT  89: IRQ    97  #NM    97  (outside loop 2)  landed at  37 /  29 loop offsets  #NM on FWAIT 0  #PF 0 at 0  mismatches A 0 B 0
+pass  8 v3 IRQ fnsave/frstor        CW 027F PIT  37: IRQ   342  #NM     0  (outside loop 1)  landed at  19 /   0 loop offsets  #NM on FWAIT 0  #PF 0 at 0  mismatches A 0 B 0
+pass  9 v3 IRQ fnsave/frstor        CW 027F PIT  67: IRQ   140  #NM     0  (outside loop 1)  landed at  20 /   0 loop offsets  #NM on FWAIT 0  #PF 0 at 0  mismatches A 0 B 0
+pass 10 v4 TS+#NM, MP=1             CW 027F PIT  41: IRQ   381  #NM   381  (outside loop 2)  landed at  48 /  33 loop offsets  #NM on FWAIT 0  #PF 0 at 0  mismatches A 0 B 0
+pass 11 v4 TS+#NM, MP=1             CW 027F PIT  97: IRQ    96  #NM    96  (outside loop 2)  landed at  32 /  25 loop offsets  #NM on FWAIT 0  #PF 0 at 0  mismatches A 0 B 0
+pass 12 v5 2 threads, lazy switch   CW 027F PIT  43: IRQ   698  #NM   698  (outside loop 4)  landed at  49 /  35 loop offsets  #NM on FWAIT 0  #PF 0 at 0  mismatches A 0 B 0
+pass 13 v5 2 threads, lazy switch   CW 027F PIT  79: IRQ   251  #NM   251  (outside loop 4)  landed at  48 /  35 loop offsets  #NM on FWAIT 0  #PF 0 at 0  mismatches A 0 B 0
+pass 14 v1 TS+#NM fnsave/frstor     CW 007F PIT  59: IRQ   195  #NM   195  (outside loop 2)  landed at  39 /  32 loop offsets  #NM on FWAIT 0  #PF 0 at 0  mismatches A 0 B 0
+pass 15 v5 2 threads, lazy switch   CW 007F PIT  61: IRQ   379  #NM   379  (outside loop 4)  landed at  44 /  34 loop offsets  #NM on FWAIT 0  #PF 0 at 0  mismatches A 0 B 0
+pass 16 v1 TS+#NM fnsave/frstor     CW 037F PIT  73: IRQ   148  #NM   148  (outside loop 2)  landed at  44 /  33 loop offsets  #NM on FWAIT 0  #PF 0 at 0  mismatches A 0 B 0
+pass 17 v2 TS+#NM fnstenv/fldenv    CW 007F PIT  83: IRQ   105  #NM   105  (outside loop 2)  landed at  27 /  24 loop offsets  #NM on FWAIT 0  #PF 0 at 0  mismatches A 0 B 0
+pass 18 v3 IRQ fnsave/frstor        CW 037F PIT 101: IRQ    89  #NM     0  (outside loop 1)  landed at  36 /   0 loop offsets  #NM on FWAIT 0  #PF 0 at 0  mismatches A 0 B 0
+Traceback (most recent call last):
+  File "tools/lockstep/gen/x87_irq.py", line 948, in <module>
+    elif c == 'parse': parse(sys.argv[2], sys.argv[3], '--raw' in sys.argv)
+                       ~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "tools/lockstep/gen/x87_irq.py", line 909, in parse
+    assert m == 0xB0, hex(m)
+           ^^^^^^^^^
+AssertionError: 0x0

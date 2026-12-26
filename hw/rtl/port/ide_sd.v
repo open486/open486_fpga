@@ -38,6 +38,16 @@
 // CD_AUDIO (docs/CDROM_AUDIO.md): region 3 = the track pool (four dwords per track, the fourth writes the entry), disc
 // table dwords 19-21 (tracks, image blocks, lead-out LBA), READ TOC from the pool, raw 2352-byte data sectors; the
 // status bit "tracks" says the drive has it. Without it the drive ignores dwords 19-21 and region 3 (as before).
+// FLOPPY (docs/FLOPPY.md): drive A:'s images. The disc table gets a second half (32 more slots of 32 dwords, region 1 from
+// CD_DISCS * 32 on): the BIOS keeps the floppy images' names, sizes, geometry and extents there. The hardware itself knows
+// only which image is in the drive, "changed", and how to move one 512-byte card block between the card and a sector
+// buffer; the BIOS (INT 13h, bios/sys/floppy.S) works out the card block. Pointer bit 18 selects:
+//   region 4  the sector buffer, dwords 0-127, read and write (locked or not)
+//   region 5  write: dword 0 the card block; dword 1 the command { bits 15-8 a slot, bit 4 insert that slot, bit 3 take
+//             the disk out (both only until the lock), bit 2 clear "changed", bit 1 write the buffer to the card block,
+//             bit 0 read it }. Read (any dword): { busy, error, changed, a disk in, 4'd0, slot (FFh none), 16'h4644 }
+// Status bit 25 of 8898h says the drive has it. A block is one turn of the CD audio's card sharing (au): the disk's or the
+// CD's stream is parked, closed, and reopened where it stopped; the audio's own turns come first.
 // The disc menu (cd_menu.v, docs/IDE_SD.md "The disc menu") reads the disc table through a second port and changes
 // the disc as the BIOS's control register does (eject, then load from the table): with the port locked too.
 module ide_sd #(
@@ -75,7 +85,7 @@ module ide_sd #(
     input       [31:0]  cp_wd,
     output      [31:0]  cp_rd,                  // all ones but the clock after cp_read
 
-    input       [11:0]  mn_ta,                  // the disc menu (cd_menu.v): the disc table's second read port
+    input       [12:0]  mn_ta,                  // the disc menu (cd_menu.v): the disc table's second read port
     output reg  [31:0]  mn_tq,                  // ... the clock after
     input               mn_ld,                  // ... eject, then load disc mn_idx unless mn_none (any time, locked or not)
     input               mn_none,
@@ -83,6 +93,20 @@ module ide_sd #(
     output              mn_ok,                  // ... the drive is on and the BIOS has given it the whole table
     output              mn_present,             // ... the disc in the drive
     output      [7:0]   mn_cur,
+    input               mn_fd,                  // (FLOPPY) mn_ld is for the floppy drive
+    output              mf_ok,                  // ... the table is complete (whether or not the CD-ROM drive is on)
+    output              mf_present,             // ... the image in the floppy drive
+    output      [7:0]   mf_cur,
+
+    // the floppy controller (fdc.v, define FDC): card blocks and the sector buffer, and the disc table through mn_ta
+    output reg          fx_ins,                 // another disk in drive A:, or none (a pulse)
+    input               fx_go, fx_dir,          // move a block (a pulse; 1: to the card)
+    input       [31:0]  fx_lba,
+    output reg          fx_done, fx_err,
+    input               fx_use, fx_we,          // the buffer's port
+    input       [6:0]   fx_a,
+    input       [31:0]  fx_wd,
+    output      [31:0]  fx_q,
 
     output      [15:0]  stat_retries,
     output              stat_slow,              // the SD clock fell back to 12.5 MHz
@@ -114,8 +138,7 @@ reg [16:0] m_cyls;
 reg [4:0]  m_heads;
 reg [8:0]  m_spt;
 reg [13:0] m_spc;
-reg [31:0] m_sectors, m_base;
-reg [7:0]  m_half;
+reg [31:0] m_sectors;
 reg [6:0]  id_wp;
 reg [31:0] idram [0:127];
 // the BIOS's port: boot_config's writes come before the CPU runs, so the two never meet
@@ -135,8 +158,7 @@ wire [2:0]  ma = mgmt_write ? mgmt_address : cp_addr;
 wire [31:0] md = mgmt_write ? mgmt_writedata : cp_wd;
 always @(posedge clk) begin
     if (!rst_n) begin
-        m_cyls <= 17'd0; m_heads <= 5'd0; m_spt <= 9'd0; m_spc <= 14'd0; m_sectors <= 32'd0; m_base <= 32'd0;
-        m_half <= 8'd0; id_wp <= 7'd0;                  // (25 MHz; sd_slow below)
+        m_cyls <= 17'd0; m_heads <= 5'd0; m_spt <= 9'd0; m_spc <= 14'd0; m_sectors <= 32'd0; id_wp <= 7'd0;                  // (25 MHz; sd_slow below)
     end else if (mw) case (ma)
         3'd0: begin idram[id_wp] <= md; id_wp <= id_wp + 7'd1; end
         3'd1: m_cyls    <= md[16:0];
@@ -144,8 +166,7 @@ always @(posedge clk) begin
         3'd3: m_spt     <= md[8:0];
         3'd4: m_spc     <= md[13:0];
         3'd5: m_sectors <= md;
-        3'd6: m_base    <= md;
-        default: m_half <= md[7:0];
+        default: ;                                      // (6, 7: the disk's first block and the SD clock's divider until 26 Dec 2026)
     endcase
 end
 
@@ -165,17 +186,34 @@ reg         req_init, req_rd, req_wr, req_stop;
 reg  [31:0] req_lba;
 wire [31:0] rd_limit;
 wire        wr_avail;
+wire [31:0] wr_rd;
 sd_host #(.TO_RD(SD_TO_RD), .TO_BUSY(SD_TO_BUSY), .HALF_INIT(CLK_HZ / 781250 - 1), .CLK3(CLK_HZ > 50_000_000), .CLK4(CLK_HZ > 75_000_000)) sd (
-    .clk(clk), .rst_n(rst_n), .run_half(m_half | { 7'd0, sd_slow }),
+    .clk(clk), .rst_n(rst_n), .run_half({ 7'd0, sd_slow }),
     .req_init(req_init), .req_rd(req_rd), .req_wr(req_wr), .req_stop(req_stop), .req_lba(req_lba),
     .ready(sd_ready), .card_ok(card_ok), .init_done(init_done), .rd_open(sd_rd_open), .wr_open(sd_wr_open), .rd_parked(sd_parked),
     .rd_limit(rd_limit), .rd_we(rd_we), .rd_wa(rd_wa), .rd_wd(rd_wd), .rd_done(rd_done), .rd_ok(rd_ok),
-    .wr_avail(wr_avail), .wr_ra(wr_ra), .wr_rd(b_rd), .wr_done(wr_done), .wr_ok(wr_ok),
+    .wr_avail(wr_avail), .wr_ra(wr_ra), .wr_rd(wr_rd), .wr_done(wr_done), .wr_ok(wr_ok),
     .stat_retries(stat_retries), .csd_ok(csd_ok), .csd(csd), .card_ccs(card_ccs),
     .sd_clk(sd_clk), .sd_cmd(sd_cmd), .sd_dat(sd_dat)
 );
 reg init_seen;                                                // the card's first init has finished
 always @(posedge clk) init_seen <= !rst_n ? 1'b0 : init_seen | init_done;
+
+// ---------------------------------------------------------------- floppy drive (FLOPPY)
+`ifdef FLOPPY
+localparam FDA = 1'b1;
+`else
+localparam FDA = 1'b0;
+`endif
+reg         fd_pend, fd_dir;                                  // a block to move: waiting or under way; 1 = to the card
+reg         fd_own;                                           // this turn of the card is the floppy's
+reg         fd_rd, fd_wr;                                     // ... its read stream is open / its block is to be written
+reg         fx_rq, fx_on;                                     // a block of the floppy controller's: waiting / under way
+reg         fd_err, f_chg, f_pres;
+reg  [4:0]  f_idx;
+reg  [31:0] fd_blk, fd_lim;
+reg  [31:0] fbuf [0:127];                                     // the sector buffer (one user at a time: the CPU, or the card)
+reg  [31:0] fb_q;
 
 // ---------------------------------------------------------------- CD audio (CD_AUDIO; docs/CDROM_AUDIO.md 5.2 - 5.3)
 // The reader turns the play range into a stream of 32-bit stereo samples in a 16 KB FIFO: audio track sectors from the
@@ -184,7 +222,8 @@ always @(posedge clk) init_seen <= !rst_n ? 1'b0 : init_seen | init_done;
 // after the audio's blocks. The output takes a sample per AU_HZ tick and counts the position in sectors of 588.
 localparam [4:0] AU_IDLE = 5'd0, AU_SEG = 5'd1, AU_HOLD = 5'd2, AU_STOPW = 5'd3, AU_X0 = 5'd4, AU_X1 = 5'd5,
                  AU_X2 = 5'd6, AU_X3 = 5'd7, AU_X4 = 5'd8, AU_OPEN = 5'd9, AU_RUN = 5'd10, AU_ASTOP = 5'd11,
-                 AU_REST = 5'd12, AU_N0 = 5'd13, AU_N1 = 5'd14, AU_N2 = 5'd15, AU_N3 = 5'd16;
+                 AU_REST = 5'd12, AU_N0 = 5'd13, AU_N1 = 5'd14, AU_N2 = 5'd15, AU_N3 = 5'd16, AU_XW = 5'd17,
+                 AU_N4 = 5'd18, AU_F0 = 5'd19, AU_F1 = 5'd20, AU_F2 = 5'd21;
 reg  [4:0]  au;
 reg         au_own;                                           // the audio has the card (the others wait)
 reg         au_rd;                                            // ... its read stream is open (rd_we / rd_done are its)
@@ -201,6 +240,7 @@ reg  [18:0] g_sec;                                            // ... a gap: sile
 reg  [9:0]  g_smp;                                            //     + g_smp (no multiplier: 90 MHz)
 wire        g_z = g_sec == 19'd0 && g_smp == 10'd0;
 reg  [18:0] n_r0, n_r1;                                       // ... the segment's sectors from its track's start
+reg  [18:0] n_st;                                             // ... its track's start (sys100 C1)
 reg  [27:0] n_img;
 reg  [11:0] ae_idx;                                           // the audio's extent: index, first image block, end, card
 reg  [22:0] ae_img0, ae_end;
@@ -220,7 +260,14 @@ reg  [31:0] f_q;
 reg         f_nz;                                             // f_lvl was not 0 a clock ago (f_q is good)
 wire [22:0] au_b    = a_need[31:9];                           // the block the reader needs
 wire [31:0] wa_img  = { au_tl, rd_wa, 2'b00 };                // the image byte of the word arriving
-wire        fw_sd   = au_rd && rd_we && wa_img == a_need && a_need < a_lim;
+// (sys100 G) sd_parked a clock late: parked stays parked while rd_limit stands still - the audio's / the floppy's own stream
+// (its limit is set when it opens), and AU_HOLD from two clocks after au_own (rd_limit_q is 0 by then)
+reg         sdp_q, own_q, own_q2;
+always @(posedge clk) begin sdp_q <= sd_parked; own_q <= rst_n && au_own; own_q2 <= own_q && au_own; end
+reg         g_zq;                                             // g_z a clock late (used with sg_v: right from AU_SEG's second clock)
+always @(posedge clk) g_zq <= g_z;
+reg         sg_lt, sg_v;                                       // (sys100 C1) a_need < a_lim registered / good in AU_SEG
+wire        fw_sd   = au_rd && rd_we && wa_img == a_need && sg_lt;   // (words are many clocks apart: sg_lt has settled)
 wire        pl_take;                                          // a PLAY takes over the reader (assigned below)
 wire        fw_gap  = au == AU_SEG && !g_z && f_lvl[12] == 1'b0 && !pl_take;
 wire        f_we    = fw_sd || fw_gap;
@@ -228,11 +275,31 @@ always @(posedge clk) begin
     if (f_we) fram[f_wp[11:0]] <= fw_sd ? rd_wd : 32'd0;
     f_q <= fram[f_rp[11:0]];
 end
-wire        seg_sd  = g_z && a_need < a_lim;      // the segment needs the card
+// (sys100 P9) the turn's first block and end, and their card blocks, in two steps (a_need -> + 8 -> two compares -> two adds
+// was 20 levels). The reader's block and the extent stand still from AU_X0 on: right when AU_OPEN uses them.
+reg  [22:0] au_bq, au_beq;
+reg  [31:0] au_cb, au_cl;
+wire        seg_sd  = g_zq && sg_v && sg_lt;       // the segment needs the card
+// (a_need / a_lim stand still in AU_SEG but for a PLAY's start: AU_SEG's first clock, and the one after a PLAY, wait)
+always @(posedge clk) begin sg_lt <= a_need < a_lim; sg_v <= rst_n && au == AU_SEG && !pl_take; end
+// synthesis translate_off
+always @(posedge clk) if (rst_n && req_stop && sd_rd_open && au_own && !sd_parked) $display("[ide] ERROR %0t stop of a running stream", $time);
+always @(posedge clk) if (rst_n && au == AU_SEG && sg_v && g_zq && !g_z) $display("[ide] ERROR %0t audio gap check", $time);
+always @(posedge clk) if (rst_n && ((au == AU_SEG && sg_v) || (au_rd && rd_we)) && sg_lt !== (a_need < a_lim))
+    $display("[ide] ERROR %0t audio segment check", $time);
+// synthesis translate_on
 // the turn's blocks: 8, to the extent's end, to the segment's end
 wire [22:0] lim_blk = a_lim[31:9] + { 22'd0, a_lim[8:0] != 9'd0 };
 wire [22:0] b8      = au_b + 23'd8;
 wire [22:0] au_be   = (b8 < ae_end && b8 < lim_blk) ? b8 : (ae_end < lim_blk) ? ae_end : lim_blk;
+always @(posedge clk) begin
+    au_bq <= au_b; au_beq <= au_be;
+    au_cb <= ae_card0 + { 9'd0, au_bq - ae_img0 }; au_cl <= ae_card0 + { 9'd0, au_beq - ae_img0 };
+end
+// synthesis translate_off
+always @(posedge clk) if (rst_n && au == AU_OPEN && (au_bq !== au_b || au_beq !== au_be || au_cb !== ae_card0 + { 9'd0, au_b - ae_img0 } ||
+                          au_cl !== ae_card0 + { 9'd0, au_be - ae_img0 })) $display("[ide] ERROR %0t audio stream limits", $time);
+// synthesis translate_on
 // the 44.1 kHz tick (a fractional divider)
 reg  [31:0] t_acc;
 wire [32:0] t_nx    = { 1'b0, t_acc } + AU_HZ;
@@ -247,8 +314,18 @@ reg  [31:0] rhead_blk;                                        // card block of r
 reg  [5:0]  whead, wtail;                                     // write: next sector to the card, sector the CPU fills
 wire [5:0]  rcnt  = rtail - rhead;                            // read: complete sectors from rhead
 wire [5:0]  wfill = wtail - whead;                            // write: complete sectors waiting for the card
-wire [31:0] m_end = m_base + m_sectors;
+wire [31:0] m_end = m_sectors;
 wire [31:0] rlim  = rhead_blk + 32'd32;
+// (sys100 P9) the block after the last one read, and that it is on the disk (registers: they stand still while the audio has
+// the card, which is when AU_REST uses them; a sector the CPU takes moves rhead and rhead_blk together)
+reg  [31:0] rt_blk;
+reg         rt_ok;
+always @(posedge clk) begin rt_blk <= rhead_blk + { 26'd0, rcnt }; rt_ok <= rt_blk < m_end; end
+// synthesis translate_off
+always @(posedge clk) if (rst_n && au == AU_REST && au_kind == 2'd2 && rvalid && !flush &&
+                          (rt_blk !== rhead_blk + { 26'd0, rcnt } || rt_ok !== (rhead_blk + { 26'd0, rcnt } < m_end)))
+    $display("[ide] ERROR %0t next disk block", $time);
+// synthesis translate_on
 // (registered, 85 MHz: the add and compare were in front of sd_host's clock-stop decision. One clock late is safe:
 // the limit only grows as the CPU reads, and a new read's first block ends long after rhead_blk is reloaded.)
 // The CD's stream: up to its extent's end or 32 blocks past the oldest unread one (two clocks late: the stream is
@@ -261,10 +338,11 @@ reg  [22:0] cd_limg;
 wire [23:0] cd_rh32 = { 1'b0, cd_rh } + 24'd32;
 always @(posedge clk) cd_limg <= (cd_rh32 < { 1'b0, e_end }) ? cd_rh32[22:0] : e_end;
 reg  [31:0] rd_limit_q;
-always @(posedge clk) rd_limit_q <= au_rd ? au_lim : au_own ? 32'd0 :       // (the audio's turn: its blocks / park)
+always @(posedge clk) rd_limit_q <= (FDA && fd_rd) ? fd_lim : au_rd ? au_lim : au_own ? 32'd0 :       // (the audio's turn: its blocks / park)
                                     cvalid ? e_card0 + { 9'd0, cd_limg - e_img0 } : (rlim < m_end) ? rlim : m_end;
 assign rd_limit = rd_limit_q;
-assign wr_avail = wfill != 6'd0 && !au_own;                  // (the audio's turn: the write stream idles)
+assign wr_avail = (FDA && fd_wr) || (wfill != 6'd0 && !au_own);
+assign wr_rd    = (FDA && fd_own) ? fb_q : b_rd;                  // (the audio's turn: the write stream idles)
 
 reg  [31:0] ram [0:4095];
 reg  [11:0] a_addr;
@@ -281,7 +359,7 @@ end
 always @(posedge clk) begin id_q <= idram[a_addr[6:0]]; id_qa <= a_addr[6:0]; end
 wire [11:0] b_addr = sd_rd_open ? { rtail[4:0], rd_wa } : { whead[4:0], wr_ra };
 always @(posedge clk) begin                                   // port B: the SD side
-    if (rd_we && !au_rd) ram[b_addr] <= rd_wd;
+    if (rd_we && !au_rd && !(FDA && fd_rd)) ram[b_addr] <= rd_wd;
     b_rd <= ram[b_addr];
 end
 
@@ -310,7 +388,8 @@ localparam CDA = 1'b0;
 `endif
 reg         cd_on, cd_lock, cd_tv;
 reg  [15:0] cd_ptr;                                           // the port's dword pointer
-reg  [1:0]  cd_rgn;                                           // ... its region: 0 extents, 1 disc table, 2 control, 3 tracks
+reg  [2:0]  cd_rgn;                                           // ... its region: 0 extents, 1 disc table, 2 control, 3 tracks
+                                                              //     (FLOPPY) 4 sector buffer, 5 floppy command / status
 reg  [95:0] p_hold;                                           // a track's dwords 0-2, until dword 3 comes
 reg  [22:0] x_hold;                                           // an extent's image block, until its card block comes
 wire        cd_dsel = drive_select && cd_on;                  // the slave answers
@@ -356,7 +435,7 @@ localparam [4:0] C_IDLE = 5'd0, C_PKT = 5'd1, C_DEC = 5'd2, C_DEC2 = 5'd3, C_RD0
                  C_SRCH = 5'd6, C_SW = 5'd7, C_SCMP = 5'd8, C_SX0 = 5'd9, C_SX1 = 5'd10, C_SX2 = 5'd11, C_SX3 = 5'd12,
                  C_ROPEN = 5'd13, C_CHUNK = 5'd14, C_RWAIT = 5'd15, C_PF0 = 5'd16, C_PF1 = 5'd17, C_XFER = 5'd18,
                  C_DONE = 5'd19, C_CAP = 5'd20, C_T0 = 5'd21, C_T1 = 5'd22, C_T2 = 5'd23, C_T3 = 5'd24, C_T4 = 5'd25,
-                 C_PL0 = 5'd27, C_PL1 = 5'd28, C_P1 = 5'd29, C_Q0 = 5'd30, C_Q1 = 5'd31;
+                 C_TM = 5'd26, C_PL0 = 5'd27, C_PL1 = 5'd28, C_P1 = 5'd29, C_Q0 = 5'd30, C_Q1 = 5'd31;
 // PLAY / READ SUB-CHANNEL (CD_AUDIO): the lookup's use, the range, the position's reply fields
 reg  [1:0]  c_lk;                                             // C_T0-C_T3 for: 0 READ, 1 PLAY, 2 the sub-channel
 reg  [31:0] pl_s;
@@ -371,14 +450,16 @@ reg  [23:0] q_amsf, q_rmsf;
 reg  [6:0]  mc_m;
 reg  [5:0]  mc_s;
 // the track found by the lookup (C_T0-C_T2) and the READ's position in it
-reg  [18:0] f_start, f_count;
+reg  [18:0] f_start;
+reg  [20:0] f_count;                                          // (21 bits, as t_x: a disc without tracks can be 4 GB)
 reg  [1:0]  f_mode;                                           // 0 cooked 2048, 1 raw MODE1, 2 raw MODE2 form 1, 3 audio
 reg  [3:0]  f_ctl;
 reg  [27:0] f_img16;
 reg  [6:0]  f_ti;                                             // its index among the disc's tracks
-reg  [18:0] t_x;                                              // the LBA looked up
+reg  [20:0] t_x;                                              // the LBA looked up
 reg         t_bad;                                            // ... READ: not all of it in the data track
-wire [18:0] t_rel = t_x - f_start;                            // ... its sector in the track found
+reg  [20:0] t_relq;                                           // (sys100 C1: registered in C_T3, multiplied in C_TM)
+wire [20:0] t_rel = t_x - f_start;                            // ... its sector in the track found
 reg  [1:0]  c_mode;                                           // READ: the track's mode
 reg  [11:0] c_sleft;                                          // READ: bytes left in the current 2048-byte sector
 reg  [18:0] c_srem;                                           // READ: sectors left in the track from the current one
@@ -391,24 +472,32 @@ localparam [2:0] MG_IDLE = 3'd0, MG_STOP = 3'd1, MG_R0 = 3'd2, MG_R1 = 3'd3, MG_
 // extent RAM: { first image block (23), first card block (32) }; disc table: 32 dwords per disc
 reg  [54:0] xram [0:(1 << XB) - 1];
 reg  [54:0] x_q;
-reg  [31:0] tram [0:(1 << TB) - 1];
+localparam integer TF = TB + (FDA ? 1 : 0);                   // (FLOPPY: the floppy images' half after the discs')
+reg  [31:0] tram [0:(1 << TF) - 1];
 reg  [31:0] t_q;
 wire        x_eng = mg != MG_IDLE || (ck >= C_SRCH && ck <= C_SX3) || (au >= AU_X0 && au <= AU_X4);
 wire [XB-1:0] x_a = x_eng ? x_ra[XB-1:0] : cd_ptr[XB:1];
-wire [TB-1:0] t_a = (ld != 3'd0) ? { ld_idx, ld_w } : cd_ptr[TB-1:0];
+wire [TB:0]   t_ax = (ld != 3'd0) ? { 1'b0, ld_idx, ld_w } : cd_ptr[TB:0];
+wire [TF-1:0] t_a = t_ax[TF-1:0];
 wire        cdp_wd = cp_write && cp_a3 && cp_a2;              // 889Ch write
-wire        x_we = cdp_wd && !cd_lock && cd_rgn == 2'd0 && cd_ptr[0];
-wire        t_we = cdp_wd && !cd_lock && cd_rgn == 2'd1;
+wire        x_we = cdp_wd && !cd_lock && cd_rgn == 3'd0 && cd_ptr[0];
+wire        t_we = cdp_wd && !cd_lock && cd_rgn == 3'd1;
+wire        fb_we = FDA && cdp_wd && cd_rgn == 3'd4 && !fd_pend;
+wire        fc_we = FDA && cdp_wd && cd_rgn == 3'd5;
+always @(posedge clk) begin                                   // the floppy's sector buffer
+    if ((fx_use ? fx_we : fb_we) || (FDA && fd_rd && rd_we)) fbuf[fd_own ? rd_wa : fx_use ? fx_a : cd_ptr[6:0]] <= fd_own ? rd_wd : fx_use ? fx_wd : cp_wd;
+    fb_q <= fbuf[fd_own ? wr_ra : fx_use ? fx_a : cd_ptr[6:0]];
+end
 always @(posedge clk) begin
     if (x_we) xram[cd_ptr[XB:1]] <= { x_hold, cp_wd };
     x_q <= xram[x_a];
 end
 // (the table's write is registered: its port A takes the menu's reads when no write is due)
 reg           t_we_q;
-reg  [TB-1:0] t_wa_q;
+reg  [TF-1:0] t_wa_q;
 reg  [31:0]   t_wd_q;
-always @(posedge clk) begin t_we_q <= t_we; t_wa_q <= cd_ptr[TB-1:0]; t_wd_q <= cp_wd; end
-wire [TB-1:0] t_pa = t_we_q ? t_wa_q : mn_ta[TB-1:0];
+always @(posedge clk) begin t_we_q <= t_we; t_wa_q <= cd_ptr[TF-1:0]; t_wd_q <= cp_wd; end
+wire [TF-1:0] t_pa = t_we_q ? t_wa_q : mn_ta[TF-1:0];
 always @(posedge clk) begin
     if (t_we_q) tram[t_pa] <= t_wd_q;
     mn_tq <= tram[t_pa];
@@ -418,6 +507,20 @@ always @(posedge clk) t_q <= tram[t_a];
 // start LBA (19, dword 0) } = 96 bits used of the 128 the port writes (docs/CDROM_AUDIO.md 5.1)
 reg  [95:0] pram [0:(1 << PB) - 1];
 reg  [95:0] p_q;
+// (sys100 G) the entry again and its end: the lookups (AU_N2, C_T2) compare registers, in their second clock
+reg  [95:0] pw_q;
+reg  [19:0] pw_end;
+reg         n2_v, t2_v;
+always @(posedge clk) begin
+    pw_q <= p_q; pw_end <= { 1'b0, p_q[18:0] } + { 1'b0, p_q[43:25] };
+    n2_v <= rst_n && au == AU_N2 && !n2_v; t2_v <= rst_n && ck == C_T2 && !t2_v;
+end
+wire [18:0] pw_start = pw_q[18:0];
+wire [1:0]  pw_mode  = pw_q[20:19];
+wire [3:0]  pw_ctl   = pw_q[24:21];
+wire [18:0] pw_count = pw_q[43:25];
+wire [27:0] pw_img16 = pw_q[71:44];
+wire [23:0] pw_msf   = pw_q[95:72];
 reg  [PB-1:0] k_pa;                                           // the track lookup's entry
 wire [18:0] pq_start = p_q[18:0];
 wire [1:0]  pq_mode  = p_q[20:19];
@@ -428,21 +531,33 @@ wire [23:0] pq_msf   = p_q[95:72];
 assign mn_ok      = cd_on && cd_tv;
 assign mn_present = m_present;
 assign mn_cur     = m_idx;
+assign mf_ok      = FDA && cd_tv;
+assign fx_q       = fb_q;
+assign mf_present = f_pres;
+assign mf_cur     = { 3'd0, f_idx };
+// synthesis translate_off
+always @(posedge clk) if (rst_n && CDA && cp_rq && cp_rq3 && cp_rq2 && cp_rgn_q == 3'd3 && au == AU_IDLE && pw_q !== p_q)
+    $display("[ide] ERROR %0t pool read-back too early", $time);
+// synthesis translate_on
 reg         cp_half_q;
-reg  [1:0]  cp_rgn_q, cp_dw_q;
+reg  [2:0]  cp_rgn_q;
+reg  [1:0]  cp_dw_q;
 wire [7:0]  cd_xb = XB;
 wire [7:0]  cd_nd = CD_DISCS;
-assign cd_prd = !cp_rq2 ? { cd_lock, cd_on, m_present, m_changed, cd_tv, CDA, 1'b0, ld != 3'd0, m_present ? m_idx : 8'hFF, cd_xb, cd_nd } :
-                cp_rgn_q == 2'd0 ? (cp_half_q ? x_q[31:0] : { 9'd0, x_q[54:32] }) :
-                cp_rgn_q == 2'd1 ? t_q :
-                (CDA && cp_rgn_q == 2'd3) ? (cp_dw_q == 2'd0 ? { pq_ctl, pq_mode, 7'd0, pq_start } :
-                                    cp_dw_q == 2'd1 ? { 13'd0, pq_count } :
-                                    cp_dw_q == 2'd2 ? { 4'd0, pq_img16 } : { 8'd0, pq_msf }) :
-                (CDA && cp_rgn_q == 2'd2) ? { 16'd0, u_cnt } : 32'd0;
+assign cd_prd = !cp_rq2 ? { cd_lock, cd_on, m_present, m_changed, cd_tv, CDA, FDA, ld != 3'd0, m_present ? m_idx : 8'hFF, cd_xb, cd_nd } :
+                cp_rgn_q == 3'd0 ? (cp_half_q ? x_q[31:0] : { 9'd0, x_q[54:32] }) :
+                cp_rgn_q == 3'd1 ? t_q :
+                (FDA && cp_rgn_q == 3'd4) ? fb_q :
+                (FDA && cp_rgn_q == 3'd5) ? { fd_pend, fd_err, f_chg, f_pres, 4'd0, f_pres ? { 3'd0, f_idx } : 8'hFF, 16'h4644 } :
+                (CDA && cp_rgn_q == 3'd3) ? (cp_dw_q == 2'd0 ? { pw_ctl, pw_mode, 7'd0, pw_start } :
+                                    cp_dw_q == 2'd1 ? { 13'd0, pw_count } :
+                                    cp_dw_q == 2'd2 ? { 4'd0, pw_img16 } : { 8'd0, pw_msf }) :
+                (CDA && cp_rgn_q == 3'd2) ? { 16'd0, u_cnt } : 32'd0;
 
 // reply ROM (IDENTIFY PACKET DEVICE at 0-127, reply `rid` at 16 x rid) and the fields patched in
 reg  [31:0] rrom [0:511];
-reg  [31:0] rep_q;
+reg  [8:0]  rom_aq;                                           // (sys100 Y4) the ROM behind its address register: same clock
+wire [31:0] rep_q = rrom[rom_aq];
 reg  [3:0]  rq_w;
 // ---- mkcdreply: generated by tools/mkcdreply.py (do not edit by hand)
 localparam [4:0] R_RS = 5'd8;
@@ -657,8 +772,8 @@ wire        lba_bad = lba_hi || lba >= m_sectors;
 reg  [4:0]  blk_q;
 reg         lba_bad_q, lba_in_q, rd_over_q;
 wire        rd_over = c_rdmul && lba_mode && (c_48 || m_sectors[31:28] == 4'd0) && lba + { 27'd0, blk_q } > m_sectors;
-wire [31:0] tgt = m_base + lba;                         // card block of `lba`
-wire        hit = sd_rd_open && tgt == rhead_blk;              // the read starts where the read-ahead is
+wire [31:0] tgt = lba;                         // card block of `lba`
+wire        hit = (sd_rd_open || rv_re) && tgt == rhead_blk;              // the read starts where the read-ahead is
 
 // CPU data pointer: slot + byte offset; cw = the word it is in
 reg  [4:0]  cslot;
@@ -674,7 +789,7 @@ wire [31:0] id_p = (id_qa == 7'd29) ? { w59, id_q[15:0] } : id_q;
 wire [31:0] p_rd = idmode ? id_p : cdrep ? rep_p : a_rd;      // the prefetched word
 wire [8:0]  rom_a = (rid == R_IDP) ? { 2'b00, a_addr[6:0] } : { rid, a_addr[3:0] };
 reg  [9:0]  rq_wx;                                            // (R_TOCX: the whole word index)
-always @(posedge clk) begin rep_q <= rrom[rom_a]; rq_w <= a_addr[3:0]; rq_wx <= a_addr[9:0]; end
+always @(posedge clk) begin rom_aq <= rom_a; rq_w <= a_addr[3:0]; rq_wx <= a_addr[9:0]; end
 // R_TOCX: word 0 the header, then two words per entry (entry e = (w - 1) / 2; the last one is the lead-out)
 wire [9:0]  tq_e   = (rq_wx - 10'd1) >> 1;
 wire        tq_lo  = tq_e == { 3'd0, toc_n };                  // the lead-out entry
@@ -695,11 +810,16 @@ wire        p_eng = p_cmd || au == AU_N1;
 // reads a pool word) and tx_e = (a_addr - 1) >> 1 = (a_addr >> 1) - 1 + a_addr[0]: one adder after the port's decode
 reg  [PB-1:0] toc_bm1;
 always @(posedge clk) toc_bm1 <= m_tfirst[PB-1:0] + { {(PB-7){1'b0}}, toc_t0 - m_tnum } - 1'b1;
-wire [PB+8:0] tx_hx = { {PB{1'b0}}, a_addr[9:1] };
-wire [PB-1:0] p_ra = p_toc ? toc_bm1 + tx_hx[PB-1:0] + { {(PB-1){1'b0}}, a_addr[0] } :
+wire [11:0] tx_a = (ck == C_PF0) ? cw : cw + 12'd1;           // (a_addr as a reply moves it: no jump over raw bytes)
+// synthesis translate_off
+always @(posedge clk) if (rst_n && p_toc && (ck == C_PF0 || ck == C_PF1 || ck == C_XFER) && !w2 && !wr_data && tx_a !== a_addr)
+    $display("[ide] ERROR %0t READ TOC address", $time);
+// synthesis translate_on
+wire [PB+8:0] tx_hx = { {PB{1'b0}}, tx_a[9:1] };
+wire [PB-1:0] p_ra = p_toc ? toc_bm1 + tx_hx[PB-1:0] + { {(PB-1){1'b0}}, tx_a[0] } :
                      (ck >= C_T0 && ck <= C_T2) ? k_pa : a_pi;
 wire [PB-1:0] p_a = p_eng ? p_ra : cd_ptr[PB+1:2];
-wire        p_we = CDA && cdp_wd && !cd_lock && cd_rgn == 2'd3 && cd_ptr[1:0] == 2'd3;
+wire        p_we = CDA && cdp_wd && !cd_lock && cd_rgn == 3'd3 && cd_ptr[1:0] == 2'd3;
 always @(posedge clk) begin
     if (p_we) pram[cd_ptr[PB+1:2]] <= { cp_wd[23:0], p_hold[91:64], p_hold[50:32], p_hold[31:28], p_hold[27:26], p_hold[18:0] };
     p_q <= pram[p_a];
@@ -732,11 +852,20 @@ always @(*) begin
     if (w2) begin a_addr = w2a; a_we = w2be; a_wd = w2d; end
     else if (wr_data) begin a_addr = cw; a_we = wbe[3:0]; end
     else if (k == K_PF0 || ck == C_PF0) a_addr = cw;
-    // (raw: the word after a sector's last is across the jump; on the access that jumps, the one after that - as
-    // cw + 2 below, a margin: the bus never reads on the next clock, tb_atapi cannot tell it from np_w)
-    else if (ck == C_XFER && c_data && np_last) a_addr = np_w + ((rd_data && cp_wx) ? 12'd1 : 12'd0);
-    else a_addr = cw + ((rd_data && word_x) ? 12'd2 : 12'd1);
+    // (raw: the word after a sector's last is across the jump)
+    // (sys100 C1) from the pointer alone, not the access in this clock (byte enables -> size -> cw + 2 -> the track pool's
+    // address was 16 levels): the word is there two clocks after an access, and the next one comes three clocks later at the
+    // earliest (avalon_wait1r; two without it)
+    else if (ck == C_XFER && c_data && np_last) a_addr = np_w;
+    else a_addr = cw + 12'd1;
 end
+// synthesis translate_off
+reg io_rv_q;
+always @(posedge clk) begin
+    io_rv_q <= rst_n && (rd_data || rd_cd);
+    if (rst_n && io_rv_q && (rd_data || rd_cd)) $display("[ide] ERROR %0t data reads on two clocks in a row", $time);
+end
+// synthesis translate_on
 
 wire [7:0]  dh_val = 8'h80 | (lba_mode ? 8'h40 : 8'h00) | 8'h20 | (drive_select ? 8'h10 : { 4'd0, head });
 wire [15:0] cyl_rd = drive_select ? (cd_on ? c_cyl : 16'hFFFF) : cylinder;
@@ -748,6 +877,10 @@ wire        srst_go  = ide_3f6_write && ide_3f6_writedata[2];
 wire        srst_end = ide_3f6_write && !ide_3f6_writedata[2] && srst;
 
 reg         rvalid;                                           // the ring holds the read stream's data
+// (26 Dec 2026) a turn's end does not open the disk's read-ahead again while the ring is full: the card got a CMD18, no clock,
+// and at the next turn a CMD12, without a block sent (after a few of those a real card sent nothing more: docs/FLOPPY.md).
+// rv_re: it is to be opened (at rt_blk) when there is room
+reg         rv_re;
 reg         rerr;                                             // the read stream ended on a bad block
 reg         wr_started;                                       // the CMD25 stream of this command is open
 reg         first;                                            // the command's first DRQ block
@@ -761,12 +894,19 @@ reg  [31:0] lba0;                                             // the command's f
 wire        rd_cd  = io_rv && !io_address && io_byteenable[0] && cd_dsel && c_drq && ck == C_XFER && !c_out;
 wire        wr_cd  = io_write && !io_address && io_byteenable[0] && cd_dsel && c_drq && (ck == C_PKT || (ck == C_XFER && c_out));
 wire        cd_go  = wr_cmd && cd_dsel && (!c_bsy || cv == 8'h08);
+// the packet's next bytes: the written lanes turned to where they go, a write enable per byte
+wire [31:0] pk_rot = (c_poff[1:0] == 2'd0) ? io_writedata : (c_poff[1:0] == 2'd1) ? { io_writedata[23:0], io_writedata[31:24] } :
+                     (c_poff[1:0] == 2'd2) ? { io_writedata[15:0], io_writedata[31:16] } : { io_writedata[7:0], io_writedata[31:8] };
+wire [18:0] pk_we  = { 15'd0, io_byteenable } << c_poff;
 wire [7:0]  p0 = pkt[7:0],   p1 = pkt[15:8],  p2 = pkt[23:16], p3 = pkt[31:24], p4 = pkt[39:32], p5 = pkt[47:40];
 wire [7:0]  p6 = pkt[55:48], p7 = pkt[63:56], p8 = pkt[71:64], p9 = pkt[79:72];
 wire [31:0] rd_lba = { p2, p3, p4, p5 };
 reg  [31:0] rd_rend;                                          // READ's range (tracks: the lead-out); registered: it
 always @(posedge clk) rd_rend <= (m_tcnt != 7'd0) ? { 13'd0, m_lout } : { 11'd0, m_size };   // changes at a load
 wire [31:0] rd_len = (p0 == 8'h28) ? { 16'd0, p7, p8 } : { p6, p7, p8, p9 };
+// (sys100 G) READ's range check registered: C_DEC decides in its second clock
+reg         rd_out, dec_v;
+always @(posedge clk) begin rd_out <= rd_lba >= rd_rend || rd_len > rd_rend - rd_lba; dec_v <= rst_n && ck == C_DEC && !dec_v; end
 wire [3:0]  toc_fmt = (p2[3:0] != 4'd0) ? p2[3:0] : { 2'd0, p9[7:6] };   // (SFF-8020: the format in byte 9)
 wire [9:0]  toc_len = { toc_n, 3'b000 } + 10'd12;          // 4 + 8 x (tracks + the lead-out)
 wire [9:0]  rlen = (rid == R_IDP) ? 10'd512 : (rid == R_TOCX) ? toc_len : (rid == R_SUBX) ? 10'd24 : { 3'd0, rlen_f(rid) };
@@ -776,7 +916,10 @@ wire [15:0] bcl_e  = (c_bcl == 16'd0) ? 16'hFFFE : c_bcl;
 wire [15:0] bcl_ev = (bcl_e[15:1] == 15'd0) ? 16'd2 : { bcl_e[15:1], 1'b0 };
 wire [15:0] cap0   = !c_data ? bcl_ev : (bcl_e[15:14] != 2'd0) ? 16'd16384 : (bcl_e[13:11] != 3'd0) ? { 2'd0, bcl_e[13:11], 11'd0 } : bcl_ev;
 wire [15:0] cap    = (c_data && c_mode != 2'd0 && cap0 > 16'd12288) ? 16'd12288 : cap0;   // raw: 6 sectors fit the ring
-wire [15:0] chunk  = (c_left <= { 16'd0, cap }) ? c_left[15:0] : cap;
+reg  [15:0] cap_q;                                            // (sys100 C1) cap registered: C_CAP takes two clocks
+reg         cap_v;
+always @(posedge clk) begin cap_q <= cap; cap_v <= rst_n && ck == C_CAP && !cap_v; end
+wire [15:0] chunk  = (c_left <= { 16'd0, cap_q }) ? c_left[15:0] : cap_q;
 reg  [15:0] chunk_q;                                          // chunk, registered in C_CAP (c_left, c_bcl, c_data settled)
 // raw sectors (modes 1 / 2): the CPU pointer jumps 304 bytes at a sector's end (2352 - 2048) unless it is the track's
 // last; an access ends a sector when it takes the sector's last bytes
@@ -823,13 +966,20 @@ assign      pl_take = CDA && ck == C_P1 && (au == AU_IDLE || au == AU_SEG);
 wire        au_take = CDA && au == AU_SEG && seg_sd && f_lvl <= 13'd3072 && (a_st == 3'd1 || a_st == 3'd2) &&
                       init_seen && card_ok && mg == MG_IDLE && !(ck >= C_RSTOP && ck <= C_ROPEN) &&
                       !req_rd && !req_wr && !req_stop && !req_init && !pl_take;
-wire        sd_rdy  = sd_ready && !au_own && !au_take;        // the card for everyone else
+// the floppy takes it: a block is wanted, the reader is idle or between its turns, and the audio does not want this clock
+wire        fd_take = FDA && fd_pend && !au_take && !pl_take && (au == AU_IDLE || (au == AU_SEG && (a_st == 3'd1 || a_st == 3'd2))) &&
+                      init_seen && card_ok && mg == MG_IDLE && !(ck >= C_RSTOP && ck <= C_ROPEN) &&
+                      !req_rd && !req_wr && !req_stop && !req_init;
+wire        sd_rdy  = sd_ready && !au_own && !au_take && !fd_take;   // the card for everyone else
 always @(posedge clk) begin
     req_init <= 1'b0; req_rd <= 1'b0; req_wr <= 1'b0; req_stop <= 1'b0; w2 <= 1'b0;
     raise = 1'b0; lower = rd_stat || (wr_cmd && !drive_select); craise = 1'b0;
     if (!rst_n) begin
         hd_irq <= 1'b0; io_readdata <= 32'd0; ide_3f6_readdata <= 8'd0;
-        cd_on <= 1'b0; cd_lock <= 1'b0; cd_tv <= 1'b0; cd_ptr <= 16'd0; cd_rgn <= 2'd0;
+        cd_on <= 1'b0; cd_lock <= 1'b0; cd_tv <= 1'b0; cd_ptr <= 16'd0; cd_rgn <= 3'd0;
+        fx_rq <= 1'b0; fx_on <= 1'b0; fx_ins <= 1'b0; fx_done <= 1'b0; fx_err <= 1'b0;
+        fd_pend <= 1'b0; fd_dir <= 1'b0; fd_own <= 1'b0; fd_rd <= 1'b0; fd_wr <= 1'b0; fd_err <= 1'b0;
+        f_chg <= 1'b0; f_pres <= 1'b0; f_idx <= 5'd0; fd_blk <= 32'd0; fd_lim <= 32'd0;
         m_present <= 1'b0; m_loaded <= 1'b0; m_changed <= 1'b0; m_evt <= 2'd0; m_idx <= 8'd0;
         m_first <= 12'd0; m_count <= 12'd0; m_size <= 21'd0; m_msf <= 24'd0;
         m_tfirst <= 12'd0; m_tcnt <= 7'd0; m_tnum <= 7'd1; m_img <= 23'd0; m_lout <= 19'd0;
@@ -846,7 +996,7 @@ always @(posedge clk) begin
         lba_mode <= 1'b0; drive_select <= 1'b0; nien <= 1'b0; srst <= 1'b0; mult <= 5'd0;
         st_bsy <= 1'b0; st_drdy <= 1'b1; st_err <= 1'b0; st_drq <= 1'b0; error_reg <= 8'h01;
         idx_cnt <= 4'd0; idx_first <= 1'b0; cur_cmd <= 8'd0; k <= K_IDLE; idmode <= 1'b0;
-        rhead <= 6'd0; rtail <= 6'd0; rhead_blk <= 32'd0; rvalid <= 1'b0; rerr <= 1'b0;
+        rv_re <= 1'b0; rhead <= 6'd0; rtail <= 6'd0; rhead_blk <= 32'd0; rvalid <= 1'b0; rerr <= 1'b0;
         whead <= 6'd0; wtail <= 6'd0; wr_started <= 1'b0; wr_fail <= 1'b0; flush <= 1'b0;
         nsec <= 17'd0;
     end else begin
@@ -864,11 +1014,11 @@ always @(posedge clk) begin
         if (idx_cnt != 4'd0) idx_first <= 1'b1;
 
         // ---- SD side events (before the CPU's register writes: those win, as in hdd.v)
-        if (rd_done && !au_rd && (rvalid || cvalid)) begin
+        if (rd_done && !au_rd && !(FDA && fd_rd) && (rvalid || cvalid)) begin
             if (rd_ok) begin rtail <= rtail + 6'd1; cd_tl <= cd_tl + 23'd1; end
             else rerr <= 1'b1;
         end
-        if (wr_done && c_wr && wr_ok) begin
+        if (wr_done && c_wr && wr_ok && !(FDA && fd_own)) begin
             whead <= whead + 6'd1; wr_n <= wr_n + 32'd1;
             // the task file follows the sectors written to the card
             if (lba_mode && c_48) { hob_hcyl, hob_lcyl, hob_sector, cylinder, sector } <= l48n;
@@ -881,7 +1031,7 @@ always @(posedge clk) begin
             end
             sector_count <= sector_count - 8'd1;
         end
-        if (wr_done && c_wr && !wr_ok) wr_fail <= 1'b1;
+        if (wr_done && c_wr && !wr_ok && !(FDA && fd_own)) wr_fail <= 1'b1;
 
         // ---- PIO data
         if (rd_data) begin
@@ -953,7 +1103,9 @@ always @(posedge clk) begin
             else if (first) begin first <= 1'b0; init_tried <= 1'b0; lba0 <= lba; k <= K_CARD; end
             else k <= c_rd ? K_RWAIT : K_WROOM;
         K_CARD:                                                     // the card is up; the right stream state
-            if (!init_seen) ;
+            // (26 Dec 2026) ... decided only while the streams' state is this side's to see: a write that looked while the audio had
+            // the card closed found no stream, and waited for ever behind the read-ahead the turn's end opened again
+            if (!init_seen || au_own || req_rd || req_wr || req_stop) ;
             else if (!card_ok) begin
                 if (init_tried && sd_rdy && !req_init) abort(8'h04);
                 else if (!init_tried && sd_rdy) begin req_init <= 1'b1; init_tried <= 1'b1; end
@@ -969,7 +1121,10 @@ always @(posedge clk) begin
             if (sd_rd_open || sd_wr_open) req_stop <= 1'b1;
             else begin rvalid <= 1'b0; k <= K_CARD; end
         end
-        K_ROPEN: if (sd_rdy && !req_rd) begin
+        // (26 Dec 2026) a stream may be open here: K_CARD came while the audio (or the floppy) had closed the read-ahead for its
+        // turn, and the turn's end opened it again. Opening "over" it did nothing: the old stream's blocks went out as this read's
+        K_ROPEN: if (sd_rdy && !req_rd && (sd_rd_open || sd_wr_open)) k <= K_RSTOP;
+        else if (sd_rdy && !req_rd) begin
             rhead <= 6'd0; rtail <= 6'd0; rhead_blk <= tgt; rvalid <= 1'b1; rerr <= 1'b0; flush <= 1'b0;
             req_rd <= 1'b1; req_lba <= tgt; k <= K_RWAIT;
         end
@@ -998,7 +1153,7 @@ always @(posedge clk) begin
         endcase
         // the write stream: opened once the command's first sector is in
         if (c_wr && !wr_started && wfill != 6'd0 && sd_rdy && !sd_rd_open && !sd_wr_open && !req_wr) begin
-            req_wr <= 1'b1; req_lba <= m_base + lba0;
+            req_wr <= 1'b1; req_lba <= lba0;
             wr_started <= 1'b1; wr_n <= 32'd0;
         end
 
@@ -1025,26 +1180,46 @@ always @(posedge clk) begin
             end
         end
         if (u_hold && (f_lvl >= 13'd1024 || r_done)) u_hold <= 1'b0;
+        fx_done <= 1'b0;
+        // ---- the disk's read-ahead, closed for a turn with a full ring: on when there is room again
+        if (!rvalid || flush || ck == C_RSTOP || k == K_RSTOP || k == K_ROPEN) rv_re <= 1'b0;
+        else if (rv_re && !rcnt[5] && sd_rdy && !sd_rd_open && !sd_wr_open && !req_rd && !req_wr && !req_stop && k != K_CARD) begin
+            req_rd <= 1'b1; req_lba <= rt_blk; rv_re <= 1'b0;
+        end
         // ---- the reader
         case (au)
-        AU_IDLE: ;
+        AU_IDLE: if (fd_take) begin au_own <= 1'b1; fd_own <= 1'b1; au <= AU_HOLD; end
         AU_SEG:
             if (pl_take) ;
             else if (a_st != 3'd1 && a_st != 3'd2) au <= AU_IDLE;
+            else if (fd_take) begin au_own <= 1'b1; fd_own <= 1'b1; au <= AU_HOLD; end
             else if (au_take) begin au_own <= 1'b1; au <= AU_HOLD; end
-            else if (g_z && a_need >= a_lim && !r_done) au <= AU_N0;
+            else if (g_zq && sg_v && !sg_lt && !r_done) au <= AU_N0;
         AU_HOLD:                                                    // the open stream: parked / idle, then closed
             if (req_stop || req_rd || req_wr) ;
             else if (sd_rd_open) begin
-                if (sd_parked && sd_ready) begin
+                if (sdp_q && own_q2 && sd_ready) begin
                     au_kind <= cvalid ? 2'd1 : rvalid ? 2'd2 : 2'd0; req_stop <= 1'b1; au <= AU_STOPW;
                 end
             end else if (sd_wr_open) begin
                 if (sd_ready && !wr_done) begin au_kind <= 2'd3; req_stop <= 1'b1; au <= AU_STOPW; end
-            end else if (sd_ready) begin au_kind <= 2'd0; au <= AU_X0; end
-        AU_STOPW: if (!sd_rd_open && !sd_wr_open && sd_ready && !req_stop) au <= AU_X0;
+            end else if (sd_ready) begin au_kind <= 2'd0; au <= (FDA && fd_own) ? AU_F0 : AU_X0; end
+        AU_STOPW: if (!sd_rd_open && !sd_wr_open && sd_ready && !req_stop) au <= (FDA && fd_own) ? AU_F0 : AU_X0;
+        // ---- the floppy's turn: one block, then its stream closed
+        AU_F0: if (sd_ready && !sd_rd_open && !sd_wr_open && !req_rd && !req_wr) begin
+            req_lba <= fd_blk; req_rd <= !fd_dir; req_wr <= fd_dir; fd_rd <= !fd_dir; fd_wr <= fd_dir; au <= AU_F1;
+        end
+        AU_F1:
+            if (fd_dir ? wr_done : rd_done) begin fd_wr <= 1'b0; fd_err <= !(fd_dir ? wr_ok : rd_ok); au <= AU_F2; end
+        AU_F2:                                                      // (a failed stream closed itself)
+            if (!req_stop && sd_ready && !wr_done) begin
+                if (sd_rd_open ? sdp_q : sd_wr_open) req_stop <= 1'b1;
+                else if (!sd_rd_open && !sd_wr_open) begin
+                    fd_rd <= 1'b0; fd_pend <= 1'b0; au <= AU_REST; fx_on <= 1'b0; fx_done <= fx_on; fx_err <= fd_err;
+                end
+            end
         AU_X0:                                                      // the extent holding au_b (on from the last one)
-            if (ae_v && au_b >= ae_img0 && au_b < ae_end) au <= AU_OPEN;
+            if (ae_v && au_b >= ae_img0 && au_b < ae_end) au <= AU_XW;
             else if (ae_v && au_b >= ae_img0 && ae_idx + 12'd1 == m_first + m_count) begin
                 if (a_st == 3'd1 || a_st == 3'd2) a_st <= 3'd4;     // past the image: an error
                 au <= AU_REST;
@@ -1053,6 +1228,7 @@ always @(posedge clk) begin
                 x_ra   <= (ae_v && au_b >= ae_img0) ? ae_idx + 12'd1 : m_first;
                 au <= AU_X1;
             end
+        AU_XW: au <= AU_OPEN;                                       // (sys100 P9: au_bq / au_beq -> au_cb / au_cl)
         AU_X1: au <= AU_X2;
         AU_X2: begin
             ae_img0 <= x_q[54:32]; ae_card0 <= x_q[31:0];
@@ -1062,49 +1238,52 @@ always @(posedge clk) begin
         AU_X3: au <= AU_X4;
         AU_X4: begin ae_end <= x_q[54:32]; ae_v <= 1'b1; au <= AU_X0; end
         AU_OPEN: if (sd_ready && !sd_rd_open && !sd_wr_open && !req_rd) begin
-            req_rd <= 1'b1; req_lba <= ae_card0 + { 9'd0, au_b - ae_img0 };
-            au_rd <= 1'b1; au_tl <= au_b; au_bend <= au_be; au_lim <= ae_card0 + { 9'd0, au_be - ae_img0 }; au <= AU_RUN;
+            req_rd <= 1'b1; req_lba <= au_cb;
+            au_rd <= 1'b1; au_tl <= au_bq; au_bend <= au_beq; au_lim <= au_cl; au <= AU_RUN;
         end
         AU_RUN:
             if (rd_done) begin
                 if (rd_ok) au_tl <= au_tl + 23'd1;
                 else begin if (a_st == 3'd1 || a_st == 3'd2) a_st <= 3'd4; au <= AU_ASTOP; end   // (closed itself)
             end
-            else if (au_tl == au_bend && sd_parked && sd_ready && !req_stop) begin req_stop <= 1'b1; au <= AU_ASTOP; end
+            else if (au_tl == au_bend && sdp_q && sd_ready && !req_stop) begin req_stop <= 1'b1; au <= AU_ASTOP; end
         AU_ASTOP: if (!sd_rd_open && sd_ready && !req_stop) begin au_rd <= 1'b0; au <= AU_REST; end
         AU_REST: begin                                              // the stream that was open: on where it stopped
             case (au_kind)
             2'd1: if (cvalid) mg <= (cd_tl != e_end) ? MG_OPEN : (e_end != d_end) ? MG_STOP : MG_IDLE;
-            2'd2: if (rvalid && !flush && rhead_blk + { 26'd0, rcnt } < m_end) begin
-                      req_rd <= 1'b1; req_lba <= rhead_blk + { 26'd0, rcnt };
+            2'd2: if (rvalid && !flush && rt_ok && rcnt[5]) rv_re <= 1'b1;
+                  else if (rvalid && !flush && rt_ok) begin
+                      req_rd <= 1'b1; req_lba <= rt_blk;
                   end
             2'd3: if (c_wr && wr_started && !wr_fail && !flush && k != K_IDLE && k != K_WSTOP &&
                       !(k == K_WDRAIN && wfill == 6'd0)) begin
-                      req_wr <= 1'b1; req_lba <= m_base + lba0 + wr_n;
+                      req_wr <= 1'b1; req_lba <= lba0 + wr_n;
                   end
             default: ;
             endcase
-            au_own <= 1'b0; au <= AU_SEG;
+            au_own <= 1'b0; fd_own <= 1'b0; au <= AU_SEG;
         end
         AU_N0: if (r_lba >= r_end) begin r_done <= 1'b1; au <= AU_SEG; end else au <= AU_N1;
         AU_N1: begin au_pok <= !p_cmd; au <= AU_N2; end            // the pool reads a_pi (unless a command does)
         AU_N2:
             if (!au_pok) au <= AU_N1;
-            else if (r_lba < pq_start) begin                        // a gap: silence to the track (or the end)
-                g_sec <= ((pq_start < r_end) ? pq_start : r_end) - r_lba; g_smp <= 10'd0;
-                r_lba <= (pq_start < r_end) ? pq_start : r_end; au <= AU_SEG;
-            end else if (r_lba - pq_start < pq_count) begin
-                if (pq_mode != 2'd3) begin r_done <= 1'b1; au <= AU_SEG; end   // a data track ends the play
+            else if (!n2_v) ;                                       // (pw_q / pw_end)
+            else if (r_lba < pw_start) begin                        // a gap: silence to the track (or the end)
+                g_sec <= ((pw_start < r_end) ? pw_start : r_end) - r_lba; g_smp <= 10'd0;
+                r_lba <= (pw_start < r_end) ? pw_start : r_end; au <= AU_SEG;
+            end else if ({ 1'b0, r_lba } < pw_end) begin
+                if (pw_mode != 2'd3) begin r_done <= 1'b1; au <= AU_SEG; end   // a data track ends the play
                 else begin
-                    n_img <= pq_img16; n_r0 <= r_lba - pq_start;
-                    n_r1 <= ((pq_start + pq_count < r_end) ? pq_start + pq_count : r_end) - pq_start;
-                    r_lba <= (pq_start + pq_count < r_end) ? pq_start + pq_count : r_end;
+                    n_img <= pw_img16; n_r0 <= r_lba - pw_start;
+                    n_st <= pw_start;                               // (n_r1 a clock later, from the new r_lba: the segment's end)
+                    r_lba <= (pw_end < { 1'b0, r_end }) ? pw_end[18:0] : r_end;
                     au <= AU_N3;
                 end
             end else if (a_ti + 7'd1 < m_tcnt) begin
                 a_ti <= a_ti + 7'd1; a_pi <= a_pi + { {(PB-1){1'b0}}, 1'b1 }; au <= AU_N1;
             end else begin r_done <= 1'b1; au <= AU_SEG; end         // past the last track
-        AU_N3: begin
+        AU_N3: begin n_r1 <= r_lba - n_st; au <= AU_N4; end
+        AU_N4: begin
             a_need <= { n_img, 4'd0 } + { 13'd0, n_r0 } * 32'd2352;
             a_lim  <= { n_img, 4'd0 } + { 13'd0, n_r1 } * 32'd2352;
             au <= AU_SEG;
@@ -1129,8 +1308,8 @@ always @(posedge clk) begin
             end
         end
         if (wr_cd && ck == C_PKT) begin
-            for (i = 0; i < 4; i = i + 1)
-                if (io_byteenable[i] && { 1'b0, c_poff } + i < 12) pkt[({ 1'b0, c_poff } + i) * 8 +: 8] <= io_writedata[i * 8 +: 8];
+            for (i = 0; i < 12; i = i + 1)
+                if (pk_we[i]) pkt[i * 8 +: 8] <= pk_rot[(i % 4) * 8 +: 8];
             c_poff <= c_poff + { 1'b0, dsz };
             if ({ 1'b0, c_poff } + { 2'b0, dsz } >= 5'd12) begin c_drq <= 1'b0; c_bsy <= 1'b1; ck <= C_DEC; end
         end
@@ -1143,7 +1322,7 @@ always @(posedge clk) begin
 
         // ---- the command
         case (ck)
-        C_DEC: begin                                                // the packet
+        C_DEC: if (dec_v) begin                                                // the packet
             c_op <= p0; c_chk <= 1'b0; c_data <= 1'b0; c_out <= 1'b0; cdrep <= 1'b0; cslot <= 5'd0; coff <= 9'd0; c_lk <= 2'd0;
             if (m_changed && p0 != 8'h12 && p0 != 8'h03 && p0 != 8'h4A) begin
                 m_changed <= 1'b0; cd_cc(4'h6, 8'h28, 8'h00);         // UNIT ATTENTION: medium may have changed
@@ -1154,9 +1333,9 @@ always @(posedge clk) begin
             8'h25: if (!m_present) cd_cc(4'h2, 8'h3A, 8'h00); else cd_reply(R_RCAP, 16'd8);   // READ CAPACITY
             8'h28, 8'hA8:                                                              // READ(10) / READ(12)
                 if (!m_present) cd_cc(4'h2, 8'h3A, 8'h00);
-                else if (rd_lba >= rd_rend || rd_len > rd_rend - rd_lba) cd_cc(4'h5, 8'h21, 8'h00);
+                else if (rd_out) cd_cc(4'h5, 8'h21, 8'h00);
                 else if (rd_len == 32'd0) ck <= C_DONE;
-                else begin c_left <= { rd_len[20:0], 11'd0 }; t_x <= rd_lba[18:0]; c_data <= 1'b1; ck <= C_T0; end
+                else begin c_left <= { rd_len[20:0], 11'd0 }; t_x <= rd_lba[20:0]; c_data <= 1'b1; ck <= C_T0; end
             8'h43:                                                                     // READ TOC
                 if (!m_present) cd_cc(4'h2, 8'h3A, 8'h00);
                 else if (toc_fmt == 4'd0 && m_tcnt != 7'd0) begin                       // (tracks: from the pool)
@@ -1223,18 +1402,18 @@ always @(posedge clk) begin
             else begin cvalid <= 1'b0; ck <= C_RSTOP; end
         C_T0:                                                       // the track of t_x (no tracks: one data track)
             if (m_tcnt == 7'd0) begin
-                f_start <= 19'd0; f_count <= m_size[18:0]; f_mode <= 2'd0; f_ctl <= 4'h4; f_img16 <= 28'd0; f_ti <= 7'd0;
+                f_start <= 19'd0; f_count <= m_size; f_mode <= 2'd0; f_ctl <= 4'h4; f_img16 <= 28'd0; f_ti <= 7'd0;
                 ck <= C_T3;
             end else begin k_pa <= m_tfirst[PB-1:0]; f_ti <= 7'd0; ck <= C_T1; end
         C_T1: ck <= C_T2;                                           // (the pool reads k_pa)
-        C_T2:
-            if (t_x >= pq_start && t_x - pq_start < pq_count) begin
-                f_start <= pq_start; f_count <= pq_count; f_mode <= pq_mode; f_ctl <= pq_ctl; f_img16 <= pq_img16;
+        C_T2: if (t2_v)                                             // (pw_q / pw_end: its second clock)
+            if (t_x >= pw_start && t_x < { 1'b0, pw_end }) begin
+                f_start <= pw_start; f_count <= pw_count; f_mode <= pw_mode; f_ctl <= pw_ctl; f_img16 <= pw_img16;
                 ck <= C_T3;
-            end else if ((t_x < pq_start || f_ti + 7'd1 == m_tcnt) && c_lk == 2'd2) begin    // the position in a gap
-                f_start <= pq_start; f_count <= pq_count; f_mode <= pq_mode; f_ctl <= pq_ctl; f_img16 <= pq_img16;
-                q_i0 <= t_x < pq_start; ck <= C_T3;                 // (the next track, index 0; past the last: it)
-            end else if (t_x < pq_start || f_ti + 7'd1 == m_tcnt) cd_cc(4'h5, 8'h64, 8'h00);   // a gap: not data
+            end else if ((t_x < pw_start || f_ti + 7'd1 == m_tcnt) && c_lk == 2'd2) begin    // the position in a gap
+                f_start <= pw_start; f_count <= pw_count; f_mode <= pw_mode; f_ctl <= pw_ctl; f_img16 <= pw_img16;
+                q_i0 <= t_x < pw_start; ck <= C_T3;                 // (the next track, index 0; past the last: it)
+            end else if (t_x < pw_start || f_ti + 7'd1 == m_tcnt) cd_cc(4'h5, 8'h64, 8'h00);   // a gap: not data
             else begin f_ti <= f_ti + 7'd1; k_pa <= k_pa + { {(PB-1){1'b0}}, 1'b1 }; ck <= C_T1; end
         C_T3:                                                       // READ: a data track holding all of it
             if (c_lk == 2'd1) begin                                 // PLAY: an audio track
@@ -1242,12 +1421,15 @@ always @(posedge clk) begin
             end
             else if (c_lk == 2'd2) ck <= C_Q0;                      // the sub-channel
             else begin                                              // (the check registered, decided in C_T4: 90 MHz)
-                t_bad <= f_mode == 2'd3 || rd_lba[18:0] - f_start + rd_len[18:0] > f_count;
+                t_bad <= f_mode == 2'd3 || { 1'b0, t_rel } + { 1'b0, rd_len[20:0] } > { 1'b0, f_count };
                 c_mode <= f_mode; c_srem <= f_count - (t_x - f_start); c_sleft <= 12'd2048;
-                c_byte <= { f_img16, 4'd0 } + ((f_mode == 2'd0) ? { 2'd0, t_rel, 11'd0 } : { 13'd0, t_rel } * 32'd2352)
-                          + ((f_mode == 2'd1) ? 32'd16 : (f_mode == 2'd2) ? 32'd24 : 32'd0);
-                ck <= C_T4;
+                t_relq <= t_rel; ck <= C_TM;
             end
+        C_TM: begin
+            c_byte <= { f_img16, 4'd0 } + ((f_mode == 2'd0) ? { t_relq, 11'd0 } : { 11'd0, t_relq } * 32'd2352)
+                      + ((f_mode == 2'd1) ? 32'd16 : (f_mode == 2'd2) ? 32'd24 : 32'd0);
+            ck <= C_T4;
+        end
         C_T4:
             if (t_bad) cd_cc(4'h5, 8'h64, 8'h00);
             else begin c_b <= c_byte[31:9]; c_off <= c_byte[8:0]; ck <= C_RD0; end
@@ -1314,7 +1496,7 @@ always @(posedge clk) begin
             cd_ro <= c_off; coff <= c_off;
             req_rd <= 1'b1; req_lba <= e_card0 + { 9'd0, c_b - e_img0 }; ck <= C_CAP;
         end
-        C_CAP: begin chunk_q <= chunk; ck <= C_CHUNK; end          // (85 MHz: c_bcl -> chunk -> c_left was one clock)
+        C_CAP: if (cap_v) begin chunk_q <= chunk; ck <= C_CHUNK; end          // (85 MHz: c_bcl -> chunk -> c_left was one clock)
         C_CHUNK: begin                                              // the next DRQ block: its size in the byte count
             c_bleft <= chunk_q; c_left <= c_left - { 16'd0, chunk_q }; rw_need <= rw_need_c;
             if (!c_ata) c_cyl <= chunk_q;
@@ -1366,13 +1548,30 @@ always @(posedge clk) begin
         // ---- the BIOS's port: pointer, lock, control; loading a disc from the table
         if (cp_read && cp_a3) begin cp_half_q <= cd_ptr[0]; cp_rgn_q <= cd_rgn; cp_dw_q <= cd_ptr[1:0]; end
         if (cp_write && cp_a3 && !cp_a2) begin
-            cd_ptr <= cp_wd[15:0]; cd_rgn <= cp_wd[17:16];
+            cd_ptr <= cp_wd[15:0]; cd_rgn <= { FDA && cp_wd[18], cp_wd[17:16] };
             if (cp_wd[31]) cd_lock <= 1'b1;
         end
-        if ((cdp_wd || (cp_read && cp_a3 && cp_a2)) && cd_rgn != 2'd2) cd_ptr <= cd_ptr + 16'd1;
-        if (cdp_wd && !cd_lock && cd_rgn == 2'd0 && !cd_ptr[0]) x_hold <= cp_wd[22:0];
-        if (cdp_wd && !cd_lock && cd_rgn == 2'd3 && cd_ptr[1:0] != 2'd3) p_hold[cd_ptr[1:0] * 32 +: 32] <= cp_wd;
-        if (cdp_wd && !cd_lock && cd_rgn == 2'd2) begin
+        if ((cdp_wd || (cp_read && cp_a3 && cp_a2)) && cd_rgn != 3'd2) cd_ptr <= cd_ptr + 16'd1;
+        // ---- the floppy drive's command (FLOPPY)
+        fd_lim <= fd_blk + 32'd1;
+        fx_ins <= (fc_we && cd_ptr[0] && (cp_wd[3] || cp_wd[4]) && !cd_lock) || (FDA && mn_ld && mn_fd && cd_tv);
+        if (FDA && fx_go) fx_rq <= 1'b1;
+        if (fx_rq && !fd_pend && !fc_we) begin
+            fx_rq <= 1'b0; fx_on <= 1'b1; fd_pend <= 1'b1; fd_dir <= fx_dir; fd_blk <= fx_lba; fd_err <= 1'b0;
+        end
+        if (fc_we && !cd_ptr[0] && !fd_pend) fd_blk <= cp_wd;
+        if (fc_we && cd_ptr[0]) begin
+            if ((cp_wd[1] || cp_wd[0]) && !fd_pend) begin fd_pend <= 1'b1; fd_dir <= cp_wd[1]; fd_err <= 1'b0; end
+            if (cp_wd[2]) f_chg <= 1'b0;
+            if (cp_wd[3] && !cd_lock) begin f_pres <= 1'b0; f_chg <= 1'b1; end
+            if (cp_wd[4] && !cd_lock) begin f_pres <= 1'b1; f_chg <= 1'b1; f_idx <= cp_wd[12:8]; end
+        end
+        if (FDA && mn_ld && mn_fd && cd_tv) begin                   // the disc menu: another image, or none
+            f_pres <= !mn_none; f_chg <= 1'b1; f_idx <= mn_idx[4:0];
+        end
+        if (cdp_wd && !cd_lock && cd_rgn == 3'd0 && !cd_ptr[0]) x_hold <= cp_wd[22:0];
+        if (cdp_wd && !cd_lock && cd_rgn == 3'd3 && cd_ptr[1:0] != 2'd3) p_hold[cd_ptr[1:0] * 32 +: 32] <= cp_wd;
+        if (cdp_wd && !cd_lock && cd_rgn == 3'd2) begin
             cd_on <= cp_wd[0];
             if (cp_wd[2] || cp_wd[1]) begin                        // no disc (and the old one's stream gone)
                 if (m_present) m_evt <= 2'd3;
@@ -1383,7 +1582,7 @@ always @(posedge clk) begin
             if (cp_wd[3]) cd_tv <= 1'b1;
         end
         if (x_we || t_we || p_we) cd_tv <= 1'b0;
-        if (mn_ld && cd_on && cd_tv && ld == 3'd0) begin            // the disc menu: as the control register
+        if (mn_ld && !(FDA && mn_fd) && cd_on && cd_tv && ld == 3'd0) begin            // the disc menu: as the control register
             if (m_present) m_evt <= 2'd3;
             a_st <= 3'd0;
             m_present <= 1'b0; m_loaded <= 1'b0; cvalid <= 1'b0;

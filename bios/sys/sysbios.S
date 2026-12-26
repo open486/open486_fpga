@@ -21,6 +21,7 @@
         .include "cd.S"
         .include "cdcue.S"
         .include "cdboot.S"
+        .include "floppy.S"
         .include "boot.S"
         .include "int15.S"
         .include "time.S"

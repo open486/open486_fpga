@@ -1,3 +1,4 @@
+# Self-checking simulation test (not lockstep: QEMU does not check the DS limit). Regression: yes
 # Core 3 (quake): x87 instructions whose memory operand faults (#GP: DS limit, as DJGPP's SIGFPE trick sets it; #NM:
 # TS) and are retried after the handler, with sticky masked flags set (PE) - a faulting load that reached the FPU
 # anyway (with no data / stale data) would load a wrong control word (FLDCW 0000h: ES at once, an IRQ 13 with
@@ -141,8 +142,16 @@ round:  fninit
         inc     ecx
         cmp     ecx, 4
         jne     round
-        mov     al, 0xEE
-        out     0x80, al
+        # every instruction faulted once (4 rounds of 11), and the sums are those of the same program without #GP (QEMU)
+        mov     al, 0xB1
+        cmp     ebx, 44
+        jne     1f
+        cmp     esi, 0x95110
+        jne     1f
+        cmp     edi, 0x43F0000E
+        jne     1f
+        mov     al, 0xB0
+1:      out     0x80, al
         xor     al, al
         mov     dx, SIM_PORT
         out     dx, al

@@ -34,7 +34,9 @@ initial begin : snap_at
     integer n;
     if ($value$plusargs("snap_at=%d", n)) begin repeat (n) @(posedge clk); snap_trig = 1'b1; end
 end
-`ifdef MEMLAT_CLK
+`ifdef MEMLAT_CLK100
+always #5 clk = ~clk;                           // (memlat) the board's 100 MHz (SYS100)
+`elsif MEMLAT_CLK
 always #6.25 clk = ~clk;                        // (memlat) the board's 80 MHz (SYS80): DDR3 / pixel clocks in their real ratio
 `else
 always #10 clk = ~clk;                          // 50 MHz
@@ -101,12 +103,20 @@ end
 
 `ifdef LITE_SIM
 // (memlat) LiteDRAM's controller (sim/memlat/litedram_sim_model.v): ui_clk is its 100 MHz user clock
+`ifdef DDR1CLK
+wire clk100 = clk;                              // one clock for the CPU and the DDR3 controller (as the board)
+`else
 reg clk100 = 1'b0;
 always #5 clk100 = ~clk100;
+`endif
 wire ui_clk, ui_rst;
+`else
+`ifdef DDR1CLK
+wire ui_clk = clk;                              // one clock for the CPU and the DDR3 controller (as the board)
 `else
 reg ui_clk = 1'b0;
 always #6.154 ui_clk = ~ui_clk;                 // 81.25 MHz (MIG ui_clk, 650 MT/s / 8)
+`endif
 reg ui_rst = 1'b1;
 initial begin
     repeat (10) @(posedge ui_clk);

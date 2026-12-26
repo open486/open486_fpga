@@ -205,10 +205,47 @@ Image 60 vs 34 at 90 MHz) - the OS's own drawing and timer paths, not the hardwa
 | 14 Dec | ck_DD3a (90 MHz, not a fresh boot; DirectDraw D3 hardware, 16 MB video memory, CD audio; driver with DirectDraw D1-D5) | 95 OSR2 | 15 | 32 / 32 | 99 / 27 / 63 / 14 | **2 / 125 / 52 / 33** | 88 / 88 / 1 / 1 |
 | 14 Dec | ck_DD3a (90 MHz, fresh boot; driver with system-memory blits) | 95 OSR2 | 16 | 36 / 36 | 102 / 29 / 58 / 14 | 2 / 115 / 50 / 34 | 88 / 88 / 1 / 1 |
 | 14 Dec | ck_DD3a (same session, 2D only, after DDTEST) | 95 OSR2 | - | - | - | 2 / 124 / 50 / 34 | - |
+| 23 Dec | ck_HOLDB (90 MHz, stores no longer stop all fetching, x87 store fix; **1024x768x16**) | 95 OSR2 | **17** | **39 / 39** | 103 / 29 / 71 / 14 | 2 / 124 / 54 / 33 | 75 / 76 / 1 / 1 |
+| 23 Dec | ck_CALLA (90 MHz: ck_HOLDB + predicted pointer calls only; CPU test only) | 95 OSR2 | - | **49** | - | - | - |
+| 23 Dec | ck_LINEA (90 MHz: ck_HOLDB + predicted pointer calls, whole cache lines at once, L2 fetch-ahead; **1024x768x16**) | 95 OSR2 | **19** | **49 / 49** | 104 / 32 / 73 / 15 | 2 / 126 / 56 / 40 | 78 / 78 / 1 / 1 |
+| 24 Dec | ck_M100U (**100 MHz**, the first 100 MHz run; ck_CALLA's CPU + data segment limit check, no whole-line reads; no Sound Blaster / network card; **1024x768x16**) | 95 OSR2 | **21** | **55 / 55** | 116 / 35 / 68 / 17 | 2 / 167 / 61 / 45 | 82 / 82 / 1 / 1 |
+| 26 Dec | ck_M100A3 (**100 MHz**, ck_M100U + **Sound Blaster and network card**; no CD audio; **1024x768x16**) | 95 OSR2 | **20** | **54 / 54** | 114 / 33 / 67 / 15 | 2 / 148 / 64 / 41 | 80 / 80 / 1 / 1 |
+| 26 Dec | ck_M100B4 (**100 MHz**, ck_M100A3 + CPU and DDR3 controller on **one clock** (DDR1CLK), L2 double-read fix; **1024x768x16**) | 95 OSR2 | **20** | **54 / 54** | 116 / 34 / 68 / 15 | 2 / 147 / 56 / 41 | 80 / 80 / 1 / 1 |
+| 26 Dec | ck_M100B4, second run, **640x480x16** | 95 OSR2 | **21** | **55 / 55** | 117 / 33 / 72 / 15 | 2 / 157 / 64 / 44 | 92 / 92 / 1 / 1 |
+| 26 Dec | ck_M100B4, 2D test alone run again, **1024x768x16** | 95 OSR2 | – | – | – | 2 / 133 / 59 / 41 | – |
+| 26 Dec | ck_M100L2 (**100 MHz**, ck_M100B4 + CD audio, floppy drive and controller, new SD card reader; BIOS 0.2.5; **1024x768x16**) | 95 OSR2 | **20** | **54 / 54** | 116 / 32 / 82 / 15 | 2 / 132 / 60 / 41 | 80 / 80 / 1 / 1 |
 
 ck_DD3a from a fresh boot matches the first 90 MHz Windows 95 run (10 Dec): CPU 36 / 36, All 16, the rest within
 run-to-run noise (Square 113 / 115 / 124 / 125, Image 33 / 34). The earlier 32 / 32 run came after other programs had left
 Windows' 1 kHz timer on (~11 % here, see above) - no regression. Run CrystalMark first after boot.
+
+ck_HOLDB against ck_DD3a (fresh boot): CPU 36 -> 39 (+8 %) at the same clock, from the fetch-hold fix (docs/CPI_PROFILE.md).
+The run was at 1024x768, the others at 640x480: do not compare its 2D and 3D columns (75 against 88 for 3D is not known to
+be a regression) or its All with the rows above; a 640x480 run is still to be made.
+
+ck_LINEA against ck_HOLDB (both 1024x768x16): All 17 -> 19, CPU 39 -> 49 (+26 %), 2D Image 33 -> 40 (+21 %), 3D 75 / 76 -> 78 / 78,
+the rest within a few points, at the same clock. Three changes came in together; ck_CALLA separates them.
+
+ck_CALLA (ck_HOLDB + the predicted pointer calls, without the two memory changes): CPU 49, as ck_LINEA, so the whole CPU
+gain is the pointer calls'. The DOS games gain from the memory changes (whole cache lines at once, L2 fetch-ahead), ck_CALLA ->
+ck_LINEA: PC Player 19.5 -> 21.4 (+9.7 %), Quake 14.7 -> 15.7 (+6.8 %), Doom 46.59 -> 48.53 (+4.2 %), 3DBench 87.7 -> 89.2
+(+1.7 %). ck_LINEA had two blue screens and one freeze under Windows 95 (cause not known yet); ck_CALLA had none in 8 restarts.
+
+ck_M100U against ck_LINEA (both 1024x768x16), 90 -> 100 MHz (+11 %): CPU 49 -> 55 (+12 %), All 19 -> 21, disk sequential read
+104 -> 116 (+12 %; the SD clock is the CPU clock / 4, 22.5 -> 25 MHz), 2D Square 126 -> 167, Image 40 -> 45, 3D 78 -> 82 (+5 %);
+sequential write is lower, 73 -> 68. One run each. Not only the clock differs: ck_M100U reads cache lines a word at a time (as
+ck_CALLA), has the limit check and the 100 MHz pipeline changes, and leaves out the Sound Blaster and the network card.
+
+ck_M100A3 (ck_M100U with the Sound Blaster and the network card back) against ck_M100U: All 21 -> 20, CPU 55 -> 54, 2D Square
+167 -> 148, Image 45 -> 41, 3D 82 -> 80; one run each, the cause of the small loss not looked into. DOS programs against ck_LINEA
+(90 MHz, the best before): TOPBENCH 425 -> 470 (+10.6 %), 3DBench 89.2 -> 95.5 (+7.1 %), PC Player 21.4 -> 22.5 (+5.1 %), Doom 48.53 ->
+49.96 (+2.9 %), Quake 15.7 -> 16.8 (+7.0 %) - without ck_LINEA's whole cache lines at once, which are off at 100 MHz.
+
+ck_M100B4 (one clock for the CPU and the DDR3 controller, a DDR3 read ~6 clocks shorter, no line read twice) against ck_M100A3:
+PC Player 22.5 -> 22.8 (+1.3 %), Quake 16.8 -> 17.0 (+1.2 %), Doom 49.96 -> 50.36 (+0.8 %), TOPBENCH 470 -> 471 and 3DBench 95.5 ->
+95.6 (the same); CrystalMark the same but for 2D Circle, 64 -> 56, and 59 in a second run at 1024x768 (Square 147, then 133: 2D varies by
+about 10 % from run to run, so no clear change). One run each. As simulated: DDR3-bound loops -4
+to -13 % clocks, game-style rendering -0.3 %.
 
 ## Quake (DOS) on the board
 
@@ -219,6 +256,12 @@ Windows' 1 kHz timer on (~11 % here, see above) - no regression. Run CrystalMark
 | 6 Dec 2026 | T55c (55.6 MHz; Phil's Computer Lab suite) | 320x200 | **8.4 fps** (+10.5 % - the clock's 11 %, nearly all of it) |
 | 11 Dec 2026 | ck_T85c (90 MHz; Phil's Computer Lab suite) | 320x200 | **14.5 fps** |
 | 14 Dec 2026 | ck_DD3a (90 MHz; DirectDraw hardware, 16 MB video memory, CD audio) | 320x200 | 14.5 fps - the same |
+| 23 Dec 2026 | ck_HOLDB (90 MHz; stores no longer stop all fetching, x87 store fix) | 320x200 | **14.7 fps** (+1.4 %) |
+| 23 Dec 2026 | ck_CALLA (90 MHz; ck_HOLDB + predicted pointer calls only) | 320x200 | **14.7 fps** (as ck_HOLDB) |
+| 23 Dec 2026 | ck_LINEA (90 MHz; + predicted pointer calls, whole cache lines at once, L2 fetch-ahead) | 320x200 | **15.7 fps** (+6.8 %) |
+| 26 Dec 2026 | ck_M100A3 (**100 MHz**; Sound Blaster + network card; no whole-line reads) | 320x200 | **16.8 fps** (+7.0 % over ck_LINEA) |
+| 26 Dec 2026 | ck_M100B4 (**100 MHz**; + CPU and DDR3 controller on one clock, L2 double-read fix) | 320x200 | **17.0 fps** (+1.2 %) |
+| 26 Dec 2026 | ck_M100B4 | **640x480** | **4.7 fps** |
 
 ## Core 2: optimizations to come back to (20 Nov 2026)
 
@@ -299,6 +342,11 @@ restarts, code and data together, I/O, real-mode prefixes...). TOPBENCH on G (20
 | C3k8 (10 Dec 2026, 85 MHz; VGA read buffer + write path) | **401** (3DBench 1.0c 79.8) |
 | ck_T85c (11 Dec 2026, 90 MHz) | **425** (3DBench 1.0c 85.8; Doom high detail, Phil's lab, 45.1 fps; PC Player 19.3; subtests not recorded) |
 | ck_DD3a (14 Dec 2026, 90 MHz; DirectDraw hardware, 16 MB video memory, CD audio) | 419, 418 (MemTest 38, MemEA 17, Opcodes 14, VidMem 50, 3DGames 15, total 134 us); 3DBench 1.0c **86.1**; Doom high detail, Phil's lab, 44.81 fps; PC Player 19.3; Quake timedemo 14.5 (same as T85c) |
+| ck_HOLDB (23 Dec 2026, 90 MHz; stores no longer stop all fetching, x87 store fix) | **424** (3DBench 1.0c **87.7**; Doom high detail, Phil's lab, **46.1 fps**; Quake timedemo **14.7 fps**) |
+| ck_CALLA (23 Dec 2026, 90 MHz; ck_HOLDB + predicted pointer calls only) | - (3DBench 1.0c **87.7**; PC Player **19.5 fps**; Doom high detail, Phil's lab, **46.59 fps**; Quake timedemo **14.7 fps**) |
+| ck_LINEA (23 Dec 2026, 90 MHz; + predicted pointer calls, whole cache lines at once, L2 fetch-ahead) | **425** (MemTest 38, MemEA 13, Opcodes 12, VidMem 49, 3DGames 14, total 126 us; 3DBench 1.0c **89.2**; PC Player **21.4 fps**; Doom high detail, Phil's lab, **48.53 fps**; Quake timedemo **15.7 fps**) |
+| ck_M100A3 (26 Dec 2026, **100 MHz**; Sound Blaster + network card; no whole-line reads) | **470** (subtests not recorded; 3DBench 1.0c **95.5**; PC Player **22.5 fps**; Doom high detail, Phil's lab, **49.96 fps**; Quake timedemo **16.8 fps**) |
+| ck_M100B4 (26 Dec 2026, **100 MHz**; + CPU and DDR3 controller on one clock, L2 double-read fix) | **471** (subtests not recorded; 3DBench 1.0c **95.6**; PC Player **22.8 fps**; Doom high detail, Phil's lab, **50.36 fps**; Quake timedemo **17.0 fps**, 640x480 4.7 fps) |
 
 **Method matters (20 Nov 2026):** TOPBENCH numbers before this line were mostly taken in a Windows DOS box with
 FrontPage's Personal Web Server running in the background (it cost Windows ~30%, CrystalMark included). From now on:

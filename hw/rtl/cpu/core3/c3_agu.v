@@ -30,6 +30,9 @@ module c3_agu(
     output              q_pop,
     // stage control
     input               hold_a1, hold_a2, hold_m, hold_e, hold_w,
+`ifdef PROFILE_WHY
+    output              why_p2,             // (PROFILE_WHY: c3_why)
+`endif
     output              own_a1,
     output reg          a1_v,
     // register file, W's writes of this edge, and the forwarding sources (`SW records, c3_defs.vh)
@@ -87,6 +90,9 @@ wire        needx = xv && (agu || a1_u[`U_SPW]) && ~a1_ph;
 wire        needy = yv && agu && ~a1_ph;
 wire        a16m  = a1_u[`U_A16] && mem;
 wire        xyok  = (~needx || xok) && (~needy || yok);
+`ifdef PROFILE_WHY
+assign why_p2 = xyok;
+`endif
 assign own_a1 = a1_v && (~xyok || (a16m && ~a1_ph));
 
 // address: AX + AY + D (carry-save, one carry chain); phase 2 of A16: a1_ea + SB

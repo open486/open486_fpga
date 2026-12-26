@@ -128,6 +128,7 @@ c16:    mov     eax, 0x16161616                 # (decoded as 16-bit with 66)
         mov     byte ptr es:[0x48 + 6], 0x40
         ljmp    0x18, OFFSET c18
 c18:
+        mov     word ptr es:[0x40], 0xFFFF      # 40h: limit FFFFh again (the next round's stack is above 0FFFh)
 # ---- the LDT descriptor's base patched, LLDT, an LDT selector loaded
         mov     ax, bp
         add     ax, ax

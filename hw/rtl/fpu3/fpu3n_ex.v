@@ -18,9 +18,7 @@
 //   OPMUL (unrounded) then FIN, the divider then FIN (DIV / SQRT), RNDI then INT (FIST), the divider then the
 //   remainder pass PJ (PREM / PREM1, then FIN when an operand is small), CMPABS (two NaNs). Every value is rounded
 //   exactly once (tools/fpu3n/p2model.py: the bit-exact model of these sequences).
-//   LDF (op 15): m32 (fmt 1) / m64 (fmt 2) in a[63:0] -> extended. Normal / zero / infinity / NaN: a 4-cycle path of
-//   its own (an SNaN: IE, quieted when masked, no write when not); a denormal: the datapath's CVT (exact) plus DE
-//   (no write when DE is unmasked).
+//   (op 15, LDF, is gone since 26 Dec 2026: no micro-op used it - loads are converted by fpu3n_ctl)
 module fpu3n_ex #(
     parameter TW = 8
 ) (
@@ -56,7 +54,7 @@ module fpu3n_ex #(
 
 localparam [4:0] OP_ADD = 5'd0, OP_SUB = 5'd1, OP_MUL = 5'd2, OP_DIV = 5'd3, OP_SQRT = 5'd4, OP_ROUND = 5'd5,
                  OP_RNDINT = 5'd6, OP_RNDINT_ND = 5'd7, OP_SCALE = 5'd8, OP_PREM = 5'd9, OP_PREM1 = 5'd10,
-                 OP_CMP = 5'd11, OP_UCMP = 5'd12, OP_CVT = 5'd13, OP_FIST = 5'd14, OP_LDF = 5'd15;
+                 OP_CMP = 5'd11, OP_UCMP = 5'd12, OP_CVT = 5'd13, OP_FIST = 5'd14;
 // operand classes (docs/CORE3_FPU.md, phase 2: MID x MID / MID + MID can be neither tiny nor huge)
 localparam [3:0] K_ZERO = 4'd0, K_MID = 4'd1, K_LO = 4'd2, K_HI = 4'd3, K_DEN = 4'd4, K_INF = 4'd5, K_QNAN = 4'd6,
                  K_SNAN = 4'd7, K_BAD = 4'd8;
@@ -103,21 +101,6 @@ wire [1:0]   s_den   = h_vc[4] ? h_den : in_den;
 wire signed [17:0] s_scale = h_vc[4] ? h_scale : in_scale;
 wire [TW-1:0] s_tag  = h_vc[4] ? h_tag : in_tag;
 
-// ---- LDF: classify / rebias (a normal, zero, infinity, NaN) or the datapath's CVT (a denormal)
-wire         l_sgl   = s_fmt == 2'd1;
-wire         l_s     = l_sgl ? s_a[31] : s_a[63];
-wire         l_emax  = l_sgl ? (s_a[30:23] == 8'hFF) : (s_a[62:52] == 11'h7FF);
-wire         l_ez    = l_sgl ? (s_a[30:23] == 8'd0) : (s_a[62:52] == 11'd0);
-wire         l_fz    = l_sgl ? (s_a[22:0] == 23'd0) : (s_a[51:0] == 52'd0);
-wire [63:0]  l_frac  = l_sgl ? { s_a[22:0], 41'd0 } : { s_a[51:0], 12'd0 };     // fraction at the top
-wire         l_snan  = l_emax && !l_frac[63] && !l_fz;
-wire         l_den   = l_ez && !l_fz;
-wire [14:0]  l_e     = l_sgl ? ({ 7'd0, s_a[30:23] } + 15'd16256) : ({ 4'd0, s_a[62:52] } + 15'd15360);
-// a denormal through CVT (fmt[0] = 1): value = a[63:0] * 2^(a[78:64] - 16446)
-wire [79:0]  l_cvt   = l_sgl ? { s_a[31], 15'd16297, 41'd0, s_a[22:0] } : { s_a[63], 15'd15372, 12'd0, s_a[51:0] };
-wire         l_dp    = s_op == OP_LDF && l_den;                 // LDF by the datapath
-wire         l_own   = s_op == OP_LDF && !l_den;                // LDF by its own path
-
 // ---- the request's classes and the one-pass decision
 wire [3:0]   ka = cls(s_a), kb = cls(s_b);
 wire         ka_fin = ka == K_ZERO || ka == K_MID || ka == K_LO || ka == K_HI;
@@ -126,7 +109,7 @@ wire         ka_zm  = ka == K_ZERO || ka == K_MID, kb_zm = kb == K_ZERO || kb ==
 wire         s_dm = s_cw[1], s_om = s_cw[3];
 wire         s_f03 = s_fmt == 2'd0 || s_fmt == 2'd3;
 wire         s_dna = (ka == K_DEN || s_den[0]) && s_op != OP_ROUND && s_op != OP_RNDINT_ND && s_op != OP_FIST &&
-                     s_op != OP_CVT && s_op != OP_LDF;
+                     s_op != OP_CVT;
 wire         s_dnb = (kb == K_DEN || s_den[1]) && (s_op == OP_ADD || s_op == OP_SUB || s_op == OP_MUL ||
                      s_op == OP_DIV || s_op == OP_CMP || s_op == OP_UCMP);
 wire         s_one = ((s_op == OP_ADD || s_op == OP_SUB) && s_f03 && (ka_zm || (s_om && ka == K_HI)) &&
@@ -137,7 +120,7 @@ wire         s_one = ((s_op == OP_ADD || s_op == OP_SUB) && s_f03 && (ka_zm || (
                      (s_op == OP_RNDINT_ND && (ka_fin || ka == K_DEN)) ||
                      ((s_op == OP_CMP || s_op == OP_UCMP) && (ka_fin || ka == K_INF || (ka == K_DEN && s_dm && !s_a[63])) &&
                       (kb_fin || kb == K_INF || (kb == K_DEN && s_dm && !s_b[63]))) ||
-                     s_op == OP_CVT || l_dp;
+                     s_op == OP_CVT;
 wire         s_fast  = s_one && !((s_dna || s_dnb) && !s_dm);
 
 // ---- the sequencer's state
@@ -236,7 +219,6 @@ wire         q_iss = (qs == Q_TAB && (tb_hit || w_cmp)) || qs == Q_SP || (qs == 
                      qs == Q_PJ || qs == Q_FIN || qs == Q_INT;
 
 
-reg  [4:0]   lp_v;                              // LDF's own path (below)
 // ---- datapath
 wire         d_v, d_wr, d_c1, d_ccw, d_s, d_pre_v;
 wire [TW+4:0] d_tag, d_pre_tag;                 // { sequencer, cmp, LDF denormal, DM, DE, tag }
@@ -248,17 +230,17 @@ wire [66:0]  d_m;
 wire         d_pbusy;
 reg  [1:0]   mul_h;                             // a MUL issued 1 / 2 cycles ago
 wire         s_add   = s_op != OP_MUL;
-wire         go      = s_v && !q_busy && !(s_add && mul_h[1]) && ((l_own || s_fast) || (!d_pbusy && lp_v == 5'd0)) &&
-                       s_op[4:0] <= 5'd15;
+wire         go      = s_v && !q_busy && !(s_add && mul_h[1]) && (s_fast || !d_pbusy) &&
+                       s_op[4:0] <= 5'd14;
 wire         f_go    = go && s_fast;            // one pass
-wire         q_go    = go && !s_fast && !l_own; // the sequencer takes it
+wire         q_go    = go && !s_fast; // the sequencer takes it
 
 // one pass: the pass word from the request
 wire         f_fin   = s_op == OP_ROUND || s_op == OP_RNDINT || s_op == OP_RNDINT_ND;
 wire         f_rndi  = s_op == OP_RNDINT || s_op == OP_RNDINT_ND;
-wire         f_cvt   = s_op == OP_CVT || l_dp;
-wire [79:0]  f_a     = l_dp ? l_cvt : s_a;
-wire         f_fmt0  = l_dp ? 1'b1 : s_fmt[0];
+wire         f_cvt   = s_op == OP_CVT;
+wire [79:0]  f_a     = s_a;
+wire         f_fmt0  = s_fmt[0];
 wire signed [19:0] f_ea = $signed({ 5'd0, f_a[78:64] });
 wire signed [19:0] f_eb = $signed({ 5'd0, s_b[78:64] });
 wire [1:0]   f_fmt   = f_cvt ? 2'd3 : f_rndi ? 2'd0 : s_fmt;
@@ -349,7 +331,7 @@ fpu3n_dp #(.TW(TW + 5)) u_dp (.clk(clk), .rst_n(rst_n), .kill(kill), .in_v(d_in_
     .in_eb  (dq ? qp_eb : f_cvt ? f_ea : f_fin ? emin_of(f_fmt, f_rndi) : f_eb),
     .in_mb  (dq ? qp_mb : f_cvt ? f_a[63:0] : f_fin ? 64'd0 : s_b[63:0]),
     .in_bz  (dq ? qp_bz : f_fin || (!f_cvt && kb == K_ZERO)),
-    .in_tag (dq ? { 5'b10000, w_tag } : { 1'b0, s_op == OP_CMP || s_op == OP_UCMP, l_dp, s_cw[1], s_dna || s_dnb, s_tag }),
+    .in_tag (dq ? { 5'b10000, w_tag } : { 1'b0, s_op == OP_CMP || s_op == OP_UCMP, 1'b0, s_cw[1], s_dna || s_dnb, s_tag }),
     .pipe_busy(d_pbusy), .out_v(d_v), .out_tag(d_tag), .out_r(d_r), .out_wr(d_wr), .out_exc(d_exc), .out_c1(d_c1),
     .out_cc(d_cc), .out_ccw(d_ccw), .out_s(d_s), .out_e(d_e), .out_m(d_m), .pre_v(d_pre_v), .pre_tag(d_pre_tag));
 wire         d_sq = d_v && d_tag[TW+4];         // a sequencer pass's result
@@ -374,7 +356,9 @@ always @(posedge clk) begin
     if (kl) begin
         qs <= Q_IDLE;
     end else case (qs)
-    Q_IDLE: if (q_go) begin
+    // (sys100 G1) loaded in every idle cycle: go was the enable / reset of ~400 flip-flops (-0.47 at 100 MHz). They are
+    // read only outside Q_IDLE; q_go decides only the state
+    Q_IDLE: begin
         w_op <= s_op; w_cw <= s_cw; w_fmt <= s_fmt; w_scale <= s_scale; w_tag <= s_tag;
         w_a <= s_a; w_b <= s_b; w_ca <= 9'd1 << ka;
         w_cb <= (s_op == OP_ADD || s_op == OP_SUB || s_op == OP_MUL || s_op == OP_DIV || s_op == OP_PREM ||
@@ -384,7 +368,7 @@ always @(posedge clk) begin
         va_s <= s_a[79]; va_e <= s_a[78:64] == 15'd0 ? 20'sd1 : $signed({ 5'd0, s_a[78:64] }); va_m <= { s_a[63:0], 3'b000 };
         vb_s <= s_b[79]; vb_e <= s_b[78:64] == 15'd0 ? 20'sd1 : $signed({ 5'd0, s_b[78:64] }); vb_m <= { s_b[63:0], 3'b000 };
         t_q <= 64'd0; t_qrnd <= 1'b0; t_cc <= 3'b111; t_ccw <= 1'b0; pm_nop <= 1'b0;
-        qs <= Q_TAB;
+        if (q_go) qs <= Q_TAB;
     end
     Q_TAB:
         if (tb_hit) begin                       // (the CMPABS pass, or the SP pass, issues now)
@@ -464,56 +448,37 @@ always @(posedge clk) begin
     endcase
 end
 
-// LDF's own path: computed at issue, then 4 more cycles (the add path's latency: out_v 5 cycles after in_v)
-reg  [79:0]  lp_r [0:4];
-reg          lp_wr [0:4];
-reg          lp_ie [0:4];
-reg  [TW-1:0] lp_tag [0:4];
-integer li;
-always @(posedge clk) begin
-    lp_v <= { lp_v[3:0], go && l_own && !kill };
-    if (kill || !rst_n) lp_v <= 5'd0;
-    lp_r[0]   <= l_emax ? { l_s, 15'h7FFF, 1'b1, l_frac[63] | (l_snan & s_cw[0]), l_frac[62:1] } :
-                 l_ez   ? { l_s, 79'd0 } : { l_s, l_e, 1'b1, l_frac[63:1] };
-    lp_wr[0]  <= !(l_snan && !s_cw[0]);
-    lp_ie[0]  <= l_snan;
-    lp_tag[0] <= s_tag;
-    for (li = 1; li < 5; li = li + 1) begin
-        lp_r[li] <= lp_r[li-1]; lp_wr[li] <= lp_wr[li-1]; lp_ie[li] <= lp_ie[li-1]; lp_tag[li] <= lp_tag[li-1];
-    end
-end
-
 always @(posedge clk) begin
     if (kl) begin
         h_v <= 1'b0; h_vc <= 5'd0; mul_h <= 2'b00;
     end else begin
         mul_h <= { mul_h[0], f_go && s_op == OP_MUL };
         if (go) begin h_v <= 1'b0; h_vc <= 5'd0; end
-        else if (in_v && !h_v) begin
-            h_v <= 1'b1; h_vc <= 5'h1F; h_op <= in_op; h_a <= in_a; h_b <= in_b; h_cw <= in_cw; h_fmt <= in_fmt; h_den <= in_den;
-            h_scale <= in_scale; h_tag <= in_tag;
-        end
+        else if (in_v && !h_v) begin h_v <= 1'b1; h_vc <= 5'h1F; end
     end
+end
+// (sys100 F2) the held request's data without go: go (classify -> one-pass decision -> go) was the enable of ~220
+// flip-flops (-0.34 at 100 MHz). Used only with h_v: a load in go's cycle is not seen
+always @(posedge clk) if (in_v && !h_v) begin
+            h_op <= in_op; h_a <= in_a; h_b <= in_b; h_cw <= in_cw; h_fmt <= in_fmt; h_den <= in_den;
+            h_scale <= in_scale; h_tag <= in_tag;
 end
 // synthesis translate_off
 always @(posedge clk) if (rst_n && h_vc !== {5{h_v}}) $display("[fpu3n_ex] ERROR %0t h_v copies %b != h_v %b", $time, h_vc, h_v);
 // synthesis translate_on
-assign pre_v   = (d_pre_v && !d_pre_tag[TW+4]) || lp_v[2];
-assign pre_tag = lp_v[2] ? lp_tag[2] : d_pre_tag[TW-1:0];
+assign pre_v   = (d_pre_v && !d_pre_tag[TW+4]);
+assign pre_tag = d_pre_tag[TW-1:0];
 assign rdy_add = !h_v;
 assign rdy_mul = !h_v;
 assign rdy_it  = !h_v;
-assign idle    = !h_v && !q_busy && !d_pbusy && lp_v == 5'd0 && !d_v;
+assign idle    = !h_v && !q_busy && !d_pbusy && !d_v;
 
 // ---- result: the datapath's one-pass results, LDF's, or the sequencer's last pass (never two at once)
 wire         o_sp  = qs == Q_SPW, o_cmp = qs == Q_CMPW, o_int = qs == Q_INTW;
 wire         o_seq = d_v && d_tag[TW+4] && (o_sp || o_cmp || o_int || qs == Q_FINW || (qs == Q_PJW && !w_var));
 always @* begin
-    out_v = (d_v && !d_tag[TW+4]) || lp_v[4] || o_seq;
-    if (lp_v[4]) begin
-        out_tag = lp_tag[4]; out_r = lp_r[4]; out_wr = lp_wr[4]; out_exc = { 5'd0, lp_ie[4] }; out_c1 = 1'b0;
-        out_cc = 3'd0; out_ccw = 1'b0; out_q = 64'd0; out_qrnd = 1'b0;
-    end else if (d_tag[TW+4]) begin             // the sequencer's (FIST: the sign of the BCD integer)
+    out_v = (d_v && !d_tag[TW+4]) || o_seq;
+    if (d_tag[TW+4]) begin             // the sequencer's (FIST: the sign of the BCD integer)
         out_tag = w_tag; out_r = { o_int ? w_t[79] : d_r[79], pm_pd ? 15'd0 : d_r[78:64], d_r[63:0] };
         out_wr  = o_sp ? t_wr : !o_cmp && d_wr;
         out_exc = o_sp ? t_exc : o_cmp ? w_de : o_int ? (d_exc[0] ? 6'd1 : { w_hpe, 5'd0 }) : (d_exc | w_de);

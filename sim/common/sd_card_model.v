@@ -8,6 +8,7 @@
 // are checked against theirs. The card samples on the rising edge of sd_clk and drives
 // on the falling edge, like a real card.
 //
+// +sd_wedge=N: from the Nth read stream on that is closed before it sent a whole block, no more data until CMD0.
 // Test options: +sd_nac=N (clocks before each read block, default 4), +sd_sdsc (a standard-capacity card:
 // CCS = 0, byte addresses, CMD16), +sd_badrd=N (the Nth block sent has a bad CRC, once), +sd_badwr=N (the Nth
 // block written is answered with a CRC error status, once), +sd_quiet (no command / block log).
@@ -81,7 +82,7 @@ function [6:0] crc7_cid(input [119:0] d);     // R2: CRC7 over CID[127:8]
     end
 endfunction
 
-function [15:0] crc16_line(input [31:0] addr, input integer line);   // (byte addresses unsigned: images past 2 GB)
+function [15:0] crc16_line(input [63:0] addr, input integer line);   // (byte addresses unsigned: images past 2 GB)
     integer n; reg [15:0] c; reg fb, bitv;
     begin
         c = 16'd0;
@@ -116,18 +117,19 @@ function integer fill_block(input integer blk);
         if (hit >= 0) for (q = 0; q < 512; q = q + 1) cbuf[q] = ovl_dat[hit*512 + q];
         else begin
             for (q = 0; q < 512; q = q + 1) cbuf[q] = 8'h00;
-            if (blk >= 0 && blk < 4194304) begin            // (byte offsets in 32 bits: blocks past 2 GB read as 0)
-                r = $fseek(sdf, blk * 512, 0);
+            if (blk >= 0) begin                             // ($fseek's offset has 32 bits: in steps of 1 GB)
+                r = $fseek(sdf, (blk % 2097152) * 512, 0);
+                for (q = blk / 2097152; q > 0; q = q - 1) r = $fseek(sdf, 1073741824, 1);
                 r = $fread(cbuf, sdf);
             end
         end
         cblk = blk; fill_block = 0;
     end
 endfunction
-function [7:0] mem_rd(input [31:0] a);
+function [7:0] mem_rd(input [63:0] a);
     begin
         if (sdf != 0) begin
-            if (a / 512 != cblk) begin : fb integer d; d = fill_block(a / 512); end
+            if (a[40:9] != cblk) begin : fb integer d; d = fill_block(a[40:9]); end
             mem_rd = cbuf[a % 512];
         end
         else mem_rd = (a < MEM_BYTES) ? mem[a] : 8'h00;
@@ -135,6 +137,8 @@ function [7:0] mem_rd(input [31:0] a);
 endfunction
 
 // ---------------------------------------------------------------- test options
+integer wedge = 0, nempty = 0, nsent = 0;
+reg     wedged = 1'b0;
 integer nac = 4, badrd = 0, badwr = 0, nrd = 0, nwr = 0;
 reg     sdsc = 1'b0, quiet = 1'b0, nocsd = 1'b0, badcsd = 1'b0;
 integer blocks = MEM_BYTES / 512, rbl = 9, sz_mult, sz_c;
@@ -147,6 +151,7 @@ initial begin
     if ($test$plusargs("sd_nocsd")) nocsd = 1'b1;
     if ($test$plusargs("sd_badcsd")) badcsd = 1'b1;
     if ($value$plusargs("sd_nac=%d", nac)) ;
+    if ($value$plusargs("sd_wedge=%d", wedge)) ;
     if ($value$plusargs("sd_badrd=%d", badrd)) ;
     if ($value$plusargs("sd_badwr=%d", badwr)) ;
     if ($test$plusargs("sd_sdsc")) sdsc = 1'b1;
@@ -230,7 +235,7 @@ initial begin
                 end else if (app_cmd && idx == 6'd6) begin
                     send_r1(6'd6, 32'h00000920);
                 end else case (idx)
-                    6'd0:  begin card_state = ST_IDLE; acmd41_polls = 0; rd_run = 0; wr_run = 0; end
+                    6'd0:  begin card_state = ST_IDLE; acmd41_polls = 0; wedged = 1'b0; rd_run = 0; wr_run = 0; end
                     6'd8:  begin
                                resp = 0;
                                resp[47:0] = { 1'b0, 1'b0, 6'd8, 20'd0, arg[11:0], crc7({ 2'b00, 6'd8, 20'd0, arg[11:0] }), 1'b1 };
@@ -256,11 +261,17 @@ initial begin
                            else begin send_r1(6'd7, 32'h00000700); card_state = ST_TRAN; busy_clocks = 4; end
                     // data transfers only in the transfer state (after CMD3 + CMD7), like a real card
                     6'd18: if (card_state != ST_TRAN) $display("[sd] ERROR: CMD18 while not selected (state %0d)", card_state);
-                           else begin send_r1(6'd18, 32'h00000900); rd_block = sdsc ? arg / 512 : arg; rd_run = 1'b1; end
+                           else begin send_r1(6'd18, 32'h00000900); rd_block = sdsc ? arg / 512 : arg; rd_run = 1'b1; nsent = 0; end
                     6'd25: if (card_state != ST_TRAN) $display("[sd] ERROR: CMD25 while not selected (state %0d)", card_state);
                            else begin send_r1(6'd25, 32'h00000900); wr_block = sdsc ? arg / 512 : arg; wr_run = 1'b1; end
                     6'd16: begin send_r1(6'd16, 32'h00000900); if (arg != 512) $display("[sd] ERROR: CMD16 %0d", arg); end
-                    6'd12: begin send_r1(6'd12, 32'h00000B00); rd_run = 1'b0; wr_run = 1'b0; busy_clocks = 64; end
+                    6'd12: begin send_r1(6'd12, 32'h00000B00);
+                               if (rd_run && nsent == 0) begin
+                                   nempty = nempty + 1;
+                                   if (!quiet || wedge != 0) $display("[sd] read stream at %0d closed without a block (%0d)", rd_block, nempty);
+                                   if (nempty == wedge) begin wedged = 1'b1; $display("[sd] wedged: no data until CMD0 (test)"); end
+                               end
+                               rd_run = 1'b0; wr_run = 1'b0; busy_clocks = 64; end
                     default: $display("[sd] unsupported CMD%0d", idx);
                 endcase
                 app_cmd = (idx == 6'd55);
@@ -283,7 +294,7 @@ end
 
 // ---------------------------------------------------------------- data lines: reads
 integer    n, gap;
-reg [31:0] addr;
+reg [63:0] addr;
 reg [15:0] c0, c1, c2, c3;
 
 initial begin
@@ -293,10 +304,10 @@ initial begin
             dat_oe = 1'b1; dat_o = 4'hE;            // DAT0 low = busy
             busy_clocks = busy_clocks - 1;
             if (busy_clocks == 0) begin @(negedge sd_clk); dat_oe = 1'b0; dat_o = 4'hF; end
-        end else if (rd_run) begin
+        end else if (rd_run && !wedged) begin
             for (gap = 0; gap < nac && rd_run; gap = gap + 1) @(negedge sd_clk); // N_AC
             if (rd_run) begin
-                addr = rd_block * 512;
+                addr = { 32'd0, rd_block } * 64'd512;
                 c0 = crc16_line(addr, 0); c1 = crc16_line(addr, 1);
                 c2 = crc16_line(addr, 2); c3 = crc16_line(addr, 3);
                 nrd = nrd + 1;
@@ -314,6 +325,7 @@ initial begin
                 if (rd_run) begin @(negedge sd_clk); dat_o = 4'hF; end         // end bit
                 @(negedge sd_clk);
                 dat_oe = 1'b0;
+                if (rd_run) nsent = nsent + 1;
                 rd_block = rd_block + 1;
             end else dat_oe = 1'b0;
         end

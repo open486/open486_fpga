@@ -48,9 +48,9 @@
         # a disc in the list (CD_LSEG)
         .set L_CLUS,   64               # first cluster (0-63: the name)
         .set L_SIZE,   68               # bytes
-        .set L_KIND,   72               # 0 .iso, 1 .cue
+        .set L_KIND,   72               # 0 .iso, 1 .cue; a floppy image (floppy.S; entries 90h-AFh): 2, read-only 3
         .set L_FL,     73               # bit 0 too fragmented, bit 1 unreadable chain, bit 2 bad cue sheet, bit 3 a .cue
-                                        # and the drive has no tracks
+                                        # and the drive has no tracks (a floppy image: bit 2 not a floppy disk's size)
         .set L_CUT,    74               # 1: the name was cut at 64 characters
         .set L_W0,     76               # its files: the first (word), how many (word)
         .set L_WN,     78
@@ -126,6 +126,7 @@ cd_init:
         jne     9f
 1:      test    eax, 0x80000000
         jnz     cd_relock
+        call    fd_init0                # (the floppy drive: floppy.S)
         test    eax, 0x04000000         # tracks (CD_AUDIO)
         jz      11f
         or      byte ptr fs:[E_CD_FL], 2
@@ -146,10 +147,19 @@ cd_init:
         call    cd_scan
 2:      call    cd_put                  # extents and disc table into the drive
         call    cd_load
+        call    fd_load
         jmp     9f
 8:      call    cd_ctl
+        cmp     byte ptr fs:[E_FD_STAT], 0      # the CD-ROM drive off: the partition is read for the floppy images
+        je      9f
+        cmp     byte ptr ds:[B_HDCOUNT], 0
+        je      9f
+        call    cd_scan
+        call    cd_put
+        call    fd_load
 cd_init_x:                              # (cd_relock leaves here too)
-9:      pop     gs
+9:      call    fd_equip
+        pop     gs
         pop     fs
         pop     es
         pop     ds
@@ -198,6 +208,7 @@ cd_digits:
 
 # the drive locked by an earlier POST (a restart that did not reset it): as it is, its discs counted from the table
 cd_relock:
+        call    fd_relock
         mov     fs:[E_CD_MAX], al
         mov     byte ptr fs:[E_CD_STAT], 1
         test    eax, 0x40000000
@@ -252,9 +263,12 @@ cd_scan:
         pop     gs
         call    cd_find
         jc      2f
+        cmp     byte ptr fs:[E_CD_STAT], 2      # (1: off, floppy images only)
+        jne     11f
         mov     byte ptr fs:[E_CD_STAT], 3
-        call    cd_dir
+11:     call    cd_dir
         call    cd_prep
+        call    fd_prep
         call    cd_walk
 2:      mov     ecx, fs:[E_HD_TOTAL]
         mov     al, 5
@@ -511,6 +525,12 @@ cd_entry:
         jae     6f
         mov     eax, es:[si + 8]
         and     eax, 0x00FFFFFF
+        cmp     eax, 0x00474D49         # "IMG" / "IMA": a floppy disk
+        je      3f
+        cmp     eax, 0x00414D49
+        je      3f
+        cmp     byte ptr fs:[E_CD_STAT], 3      # (the CD-ROM drive off: no discs)
+        jne     6f
         xor     dl, dl                  # DL = the kind
         cmp     eax, 0x004F5349         # "ISO"
         je      1f
@@ -527,6 +547,16 @@ cd_entry:
         mov     gs:[CD_NEW + CD_NAMEL + 1], dl
         mov     eax, es:[si + 28]
         call    cd_insert
+        jmp     6f
+3:      cmp     byte ptr fs:[E_FD_STAT], 0
+        je      6f
+        mov     dl, es:[si + 11]        # kind 2, a read-only file 3 (write protected)
+        and     dl, 0x01
+        or      dl, 0x02
+        call    cd_name
+        mov     gs:[CD_NEW + CD_NAMEL + 1], dl
+        mov     eax, es:[si + 28]
+        call    fd_insert
 6:      mov     byte ptr fs:[E_CD_LSEQ], 0      # (a long name only for the entry right after it)
         mov     byte ptr fs:[E_CD_LOK], 0
 7:      popad
@@ -717,12 +747,13 @@ cd_bin: mov     di, gs:[CD_VARS + V_BN]
 8:      pop     ds
 9:      ret
 
-# CD_NEW, first cluster EBX, size EAX into the sorted list (the first CD_DISCS by name are kept)
+# CD_NEW, first cluster EBX, size EAX into the sorted list (the first CD_DISCS by name are kept; E_CD_LB: the list's
+# first entry - 0, or fd_insert's)
 cd_insert:
         pushad
         inc     word ptr fs:[E_CD_TOT]
         movzx   cx, byte ptr fs:[E_CD_N]
-        xor     dx, dx                  # DX = the place: after every name not above it
+        movzx   dx, byte ptr fs:[E_CD_LB]       # DX = the place: after every name not above it
 1:      cmp     dx, cx
         jae     2f
         call    cd_cmp
@@ -1018,6 +1049,8 @@ cd_put:
         pop     es
 6:      jcxz    7f
         movzx   bx, byte ptr es:[si + 3]
+        cmp     bl, FD_BASE             # (a floppy image's: fd_put)
+        jae     61f
         shl     bx, L_SHIFT
         test    byte ptr gs:[bx + L_FL], 0x0F
         jnz     61f
@@ -1145,8 +1178,12 @@ cd_put:
         inc     cl
         cmp     cl, fs:[E_CD_MAX]
         jb      8b
+        call    fd_put                  # the floppy images: the table's second half
         mov     eax, 9                  # on, the tables complete: the disc menu may use them
-        call    cd_ctl
+        cmp     byte ptr fs:[E_CD_STAT], 1
+        jne     94f
+        mov     al, 0x0C                # (off, no disc)
+94:     call    cd_ctl
         mov     al, fs:[E_CD_SHIFT]     # small clusters (under 16 KB): the POST line says so
         cmp     byte ptr fs:[E_CD_STAT], 3
         jne     9f
@@ -1278,8 +1315,14 @@ cd_poll:
         pop     eax
         ret
 # a disc the menu changed before the boot becomes the choice: CMOS 46h-4Ch (as Setup's) and a type 3 flash record.
-# CF = it changed
+# CF = it changed; the floppy disk likewise (floppy.S)
 cd_poll_save:
+        call    fd_poll_save
+        jnc     cd_poll_save1
+        call    cd_poll_save1
+        stc
+        ret
+cd_poll_save1:
         pushad
         push    ds
         push    fs

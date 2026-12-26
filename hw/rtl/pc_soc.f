@@ -17,10 +17,12 @@ hw/rtl/cpu/core3/c3_commit.v
 hw/rtl/cpu/core3/c3_mem.v
 hw/rtl/cpu/core3/c3_icache.v
 hw/rtl/cpu/core3/c3_alu.v
+hw/rtl/cpu/core3/c3_slowalu.v
 hw/rtl/cpu/core3/c3_slow.v
 hw/rtl/cpu/core3/c3_urom.v
 hw/rtl/cpu/core3/c3_fpu.v
 hw/rtl/cpu/core3/c3_cross.v          # core 3 <-> system clock crossing (step 6)
+hw/rtl/cpu/core3/c3_why.v            # core 3: a reason for every cycle, for the profiler (PROFILE_WHY)
 hw/rtl/cpu/core3/c3_dbg.v            # core 3: the debug snapshot record (DEBUG_SNAP)
 hw/rtl/cpu/core3/c3_dbgx.v           # core 3: the debug snapshot clock crossing (CORE3 + DEBUG_SNAP)
 hw/rtl/cpu/core/cpu_alu.v
@@ -79,6 +81,7 @@ hw/rtl/port/blt2d.v
 # disk, network, sound, input, debug
 hw/rtl/port/ide_sd.v
 hw/rtl/port/cd_menu.v                # the CD-ROM disc menu (hotkey, overlay)
+hw/rtl/port/fdc.v                    # the floppy controller (define FDC)
 hw/rtl/port/kbd_hotkey.v
 hw/rtl/port/osd_overlay.v
 hw/rtl/port/osd_font.v

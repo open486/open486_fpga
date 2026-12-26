@@ -33,7 +33,10 @@ wire [31:0] cp_rd;
 wire        irq;
 wire [15:0] stat_retries;
 wire        stat_slow;
-reg  [11:0] mn_ta = 0;
+reg  [12:0] mn_ta = 0;
+reg         mn_fd = 0;
+wire        mf_ok, mf_present;
+wire [7:0]  mf_cur;
 wire [31:0] mn_tq;
 reg         mn_ld = 0, mn_none = 0;
 reg  [7:0]  mn_idx = 0;
@@ -67,7 +70,7 @@ ide_sd #(.CLK_HZ(50_000_000), .SD_TO_RD(25'd400000), .SD_TO_BUSY(26'd800000), .A
     .mgmt_address(mgmt_address), .mgmt_write(mgmt_write), .mgmt_writedata(mgmt_writedata),
     .cp_write(cp_write), .cp_read(cp_read), .cp_a2(cp_a2), .cp_a3(cp_a3), .cp_wd(cp_wd), .cp_rd(cp_rd),
     .mn_ta(mn_ta), .mn_tq(mn_tq), .mn_ld(mn_ld), .mn_none(mn_none), .mn_idx(mn_idx), .mn_ok(mn_ok),
-    .mn_present(mn_present), .mn_cur(mn_cur),
+    .mn_present(mn_present), .mn_cur(mn_cur), .mn_fd(mn_fd), .fx_go(1'b0), .fx_dir(1'b0), .fx_lba(32'd0), .fx_use(1'b0), .fx_we(1'b0), .fx_a(7'd0), .fx_wd(32'd0), .mf_ok(mf_ok), .mf_present(mf_present), .mf_cur(mf_cur),
     .stat_retries(stat_retries), .stat_slow(stat_slow), .cd_l(cd_l), .cd_r(cd_r),
     .sd_clk(sd_clk), .sd_cmd(sd_cmd), .sd_dat(sd_dat)
 );
@@ -392,7 +395,10 @@ task hd_read(input integer lba, input integer n, input [8*40-1:0] what);
             rg_rd(7, st);
             for (k = 0; k < 512; k = k + 4) begin
                 data32(d);
-                if (d !== { dpat(lba + s, k + 3), dpat(lba + s, k + 2), dpat(lba + s, k + 1), dpat(lba + s, k) }) bad = bad + 1;
+                if (d !== { dpat(lba + s, k + 3), dpat(lba + s, k + 2), dpat(lba + s, k + 1), dpat(lba + s, k) }) begin
+                    if (bad == 0) $display("  sector %0d + %0d dword %0d: %h (t=%0t)", lba, s, k / 4, d, $time);
+                    bad = bad + 1;
+                end
             end
         end
         wait_nbsy(st);
@@ -507,6 +513,69 @@ task hd_write(input integer lba, input integer n, input [8*40-1:0] what);
     end
 endtask
 `endif
+`ifdef FLOPPY
+// ---------------------------------------------------------------- the floppy drive's blocks (docs/FLOPPY.md)
+// 200 card blocks from 7800 on; block b's bytes come from its version (0: never written, as the card was filled)
+localparam FB = 7800, FN = 200;
+integer     fver [0:FN-1];
+integer     fk, fq, fb1, fbad, f_ops = 0, f_play = 0, f_kind [0:3];
+reg  [31:0] fd32, fst32;
+reg         f_go = 0, f_run = 0, f_bad = 0;
+always @(negedge clk) if (f_bad) card.badrd = card.nrd + 1;       // (every block sent is spoilt)
+function [7:0] fpat(input integer b, input integer ver, input integer j);
+    fpat = (b * 17 + ver * 101 + j * 7 + (j >> 8) * 3) & 8'hFF;
+endfunction
+initial begin
+    for (fk = 0; fk < 4; fk = fk + 1) f_kind[fk] = 0;
+    #2; for (fk = 0; fk < FN; fk = fk + 1) begin
+        fver[fk] = 0; for (fq = 0; fq < 512; fq = fq + 1) card.mem[(FB + fk) * 512 + fq] = fpat(fk, 0, fq);
+    end
+end
+always @(posedge clk) if (rst_n && dut.au == 5'd19 && dut.sd_ready && !dut.sd_rd_open && !dut.sd_wr_open) begin
+    f_kind[dut.au_kind] = f_kind[dut.au_kind] + 1; if (dut.a_st == 3'd1) f_play = f_play + 1;
+end
+task fd_cmd(input [31:0] cblk, input [31:0] c);               // one block, polled
+    integer g;
+    begin
+        cpw(1, 0, 32'h50000); cpw(1, 1, cblk); cpw(1, 1, c);
+        cpw(1, 0, 32'h50000); g = 0; fst32 = 32'h80000000;
+        while (fst32[31] && g < 400000) begin cpr(1, 1, fst32); g = g + 1; end
+        if (fst32[31]) fail("18 floppy: busy for ever");
+        f_ops = f_ops + 1;
+    end
+endtask
+task fd_rdblk(input integer b);
+    begin
+        fd_cmd(FB + b, 1);
+        if (fst32[30]) fail("18 floppy read: error");
+        cpw(1, 0, 32'h40000); fbad = 0;
+        for (fq = 0; fq < 512; fq = fq + 4) begin
+            cpr(1, 1, fd32);
+            if (fd32 !== { fpat(b, fver[b], fq + 3), fpat(b, fver[b], fq + 2), fpat(b, fver[b], fq + 1), fpat(b, fver[b], fq) }) fbad = fbad + 1;
+        end
+        if (fbad) begin fail("18 floppy read: data"); $display("  block %0d version %0d: %0d bad dwords", b, fver[b], fbad); end
+    end
+endtask
+task fd_wrblk(input integer b);
+    begin
+        fver[b] = fver[b] + 1; cpw(1, 0, 32'h40000);
+        for (fq = 0; fq < 512; fq = fq + 4)
+            cpw(1, 1, { fpat(b, fver[b], fq + 3), fpat(b, fver[b], fq + 2), fpat(b, fver[b], fq + 1), fpat(b, fver[b], fq) });
+        fd_cmd(FB + b, 2);
+        if (fst32[30]) fail("18 floppy write: error");
+    end
+endtask
+always @(posedge f_go) begin                                  // blocks at random moments while the test does other things
+    f_run = 1;
+    while (f_go) begin
+        fb1 = $urandom % FN;
+        if ($urandom % 3 == 0) fd_wrblk(fb1); else fd_rdblk(fb1);
+        repeat ($urandom % 8000) @(negedge clk);
+    end
+    f_run = 0;
+end
+task f_stop; begin f_go = 0; while (f_run) @(negedge clk); repeat (4) @(negedge clk); end endtask
+`endif
 // ---------------------------------------------------------------- the tests
 reg [31:0] d32, d32b;
 reg [7:0]  v, v2, v3, v4;
@@ -519,6 +588,7 @@ initial begin
     mg(1, 4); mg(2, 16); mg(3, 63); mg(4, 1008); mg(5, 4032); mg(6, 0);
     repeat (20) @(negedge clk);
 
+`ifndef ONLY18
     // ---- 1: drive off (the reset state): the slave as before - status 00h, cylinder FFFFh
     sel_slave; rg_rd(7, v); rg_rd(4, v2); rg_rd(5, v3);
     if (v != 8'h00 || v2 != 8'hFF || v3 != 8'hFF) begin fail("1 drive off: the slave is not absent"); $display("  %h %h %h", v, v2, v3); end
@@ -948,9 +1018,98 @@ initial begin
     play9(10, 20, "17b PLAY after eject + load (idle)");
     pdisc = 8;
 `endif
+`else
+    // (-DONLY18: the floppy sections alone: the drive on with section 17b's disc 9)
+    cd_ctl(32'h0001);
+    cd_ext(0, 0, 1000); cd_ext(1, 9, 3000); cd_ext(2, 30, 2000); cd_disc(0, "Disc 0", 0, 3, 12, 0);
+    cd_ext(50, 0, 7500); cd_ext(51, 12, 7520); cd_ext(52, 35, 7560); cd_ext(53, 58, 7700); cd_ext(54, 70, 7650);
+    cd_disc(9, "Cue disc", 50, 5, 3, 0); cd_tracks(9, 410, 4, 1, 81, 20);
+    cd_trk(410, 4, 0, 0, 3, 0); cd_trk(411, 0, 3, 5, 5, 384); cd_trk(412, 0, 3, 10, 5, 1120);
+    cd_trk(413, 0, 3, 15, 5, 1856);
+    cd_ctl(32'h0903);
+    packet(cdb(8'h00, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0), 16'hFFFE); chk(6, "ONLY18 disc 9: UNIT ATTENTION");
+`ifdef CD_AUDIO
+    pdisc = 9;
+`endif
+`endif
+`ifdef CD_AUDIO
+    // ---- 17c: short disk reads at random places and moments while the audio plays: a read that starts while the audio has
+    //           the card must not take the old read-ahead's stream, reopened after the turn, for its own
+    pdisc = 9;
+    cd_ctl(32'h0903); packet(cdb(8'h00, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0), 16'hFFFE); chk(6, "17c disc 9: UNIT ATTENTION");
+    for (n = 0; n < 12; n = n + 1) begin
+        packet(cdb(8'h47, 0, 0, 0, 2, 5, 0, 2, 20, 0, 0, 0), 16'hFFFE); ok("17c PLAY");
+        x = ns;
+        while (dut.a_st == 3'd1) begin 
+            if ($urandom % 3 != 0) hd_read($urandom % 260, 1 + $urandom % 4, "17c disk read while the audio plays");
+            else hd_write(600 + $urandom % 90, 1 + $urandom % 4, "17c disk write while the audio plays");
+            repeat ($urandom % 3000) @(negedge clk); end
+        play_chk(x, 5, 15, "17c the samples");
+    end
+`endif
+`ifdef FLOPPY
+    // ---- 18: the floppy drive: status, the buffer, the table's second half, one block each way; then blocks at random
+    //          moments while the disk reads and writes, the CD reads and CD audio plays: every byte of all of them
+    cpr(1, 0, d32); if (!d32[25]) fail("18 status bit 25: the floppy drive");
+    cpw(1, 0, 32'h50000); cpr(1, 1, d32); if (d32 != 32'h00FF4644) begin fail("18 no disk at first"); $display("  %h", d32); end
+    cpw(1, 0, 32'h10000 | (32 * 32 + 5 * 32)); for (k = 0; k < 32; k = k + 1) cpw(1, 1, 32'hF1000000 + k);
+    cpw(1, 0, 32'h10000 | (32 * 32 + 5 * 32)); for (k = 0; k < 32; k = k + 1) begin cpr(1, 1, d32); if (d32 != 32'hF1000000 + k) fail("18 the table's floppy half"); end
+    cpw(1, 0, 32'h10000 | (5 * 32)); cpr(1, 1, d32); if (d32 == 32'hF1000000) fail("18 the floppy half is the discs' half");
+    @(negedge clk); mn_ta = 32 * 32 + 5 * 32 + 9; @(negedge clk); @(negedge clk); if (mn_tq != 32'hF1000009) fail("18 the menu's port: the floppy half");
+    cpw(1, 0, 32'h50001); cpw(1, 1, 32'h0510); cpw(1, 0, 32'h50000); cpr(1, 1, d32);
+    if (d32 != 32'h30054644 || !mf_present || mf_cur != 5) begin fail("18 insert slot 5"); $display("  %h", d32); end
+    cpw(1, 0, 32'h50001); cpw(1, 1, 32'h4); cpr(1, 1, d32); if (d32 != 32'h10054644) begin fail("18 clear changed"); $display("  %h", d32); end
+    cpw(1, 0, 32'h50001); cpw(1, 1, 32'h8); cpr(1, 1, d32); if (d32 != 32'h20FF4644) begin fail("18 take the disk out"); $display("  %h", d32); end
+    fd_rdblk(0); fd_wrblk(1); fd_rdblk(1); fd_rdblk(2); fd_rdblk(1);
+    f_go = 1;
+    for (k = 0; k < 6; k = k + 1) begin hd_read(10 + 40 * k, 60, "18 disk read"); repeat ($urandom % 20000) @(negedge clk); end
+    f_stop;
+`ifdef CD_AUDIO
+    f_go = 1;
+    for (k = 0; k < 4; k = k + 1) hd_write(400 + 40 * k, 40, "18 disk write");
+    rd9(0, 3, "18 CD read"); rd9(0, 3, "18 CD read again");
+    play9(5, 20, "18 PLAY with the floppy busy");
+    packet(cdb(8'h47, 0, 0, 0, 2, 5, 0, 2, 20, 0, 0, 0), 16'hFFFE); ok("18 PLAY (disk and floppy with it)");
+    x = ns; hd_read(10, 40, "18 disk read, audio and floppy"); hd_write(560, 24, "18 disk write, audio and floppy"); hd_read(50, 40, "18 disk read (2)");
+    au_wait(400); play_chk(x, 5, 15, "18 the samples of that play");
+    f_stop;
+    bad = 0;
+    for (n = 0; n < 160 * 512; n = n + 1) if (card.mem[(400 + n / 512) * 512 + n % 512] !== 8'((400 + n / 512) * 11 + (n % 512) * 3 + 7)) bad = bad + 1;
+    for (n = 0; n < 24 * 512; n = n + 1) if (card.mem[(560 + n / 512) * 512 + n % 512] !== 8'((560 + n / 512) * 11 + (n % 512) * 3 + 7)) bad = bad + 1;
+    if (bad) begin fail("18 the disk writes' data on the card"); $display("  %0d bad bytes", bad); end
+    for (k = 400; k < 584; k = k + 1) for (n = 0; n < 512; n = n + 1) card.mem[k * 512 + n] = dpat(k, n);   // (as it was)
+    if (f_play < 5 || f_kind[3] == 0) fail("18 coverage: not during a play / a disk write");
+`endif
+    f_go = 1; for (k = 0; k < 3; k = k + 1) hd_read(100, 30, "18 disk read (3)"); f_stop;
+    bad = 0;
+    for (k = 0; k < FN; k = k + 1) for (n = 0; n < 512; n = n + 1) if (card.mem[(FB + k) * 512 + n] !== fpat(k, fver[k], n)) bad = bad + 1;
+    if (bad) begin fail("18 the floppy blocks on the card"); $display("  %0d bad bytes", bad); end
+    if (f_kind[2] == 0) fail("18 coverage: no turn out of an open disk read");
+    // a block that never reads: the error bit, the other streams go on; a good one clears it
+    f_bad = 1; fd_cmd(FB + 3, 1); if (!fst32[30]) fail("18 a bad block: no error"); f_bad = 0; card.badrd = 0;
+    fd_rdblk(3); hd_read(10, 4, "18 disk read after a bad block");
+    $display("tb_atapi: floppy: %0d blocks (streams parked: none %0d, CD %0d, disk read %0d, disk write %0d; %0d during a play), underruns %0d",
+             f_ops, f_kind[0], f_kind[1], f_kind[2], f_kind[3], f_play, dut.u_cnt);
+`endif
     cd_ctl(32'h0003);
     packet(cdb(8'h00, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0), 16'hFFFE); chk(6, "16 disc 0 back: UNIT ATTENTION");
     rd10(0, 0, 12, 16'hFFFE, "16 disc 0 back: its data");
+
+`ifndef ONLY18
+    // ---- 16b: a disc without tracks past 1 GiB (589,824 sectors in 3 extents): sectors 0, 20000h and 80000h on are other
+    //           places (19 bits of the sector number wrapped: wrong data at 80000h, an error at 20000h)
+    cd_ext(40, 0, 1000); cd_ext(41, 32'h80000, 4000); cd_ext(42, 32'h200000, 5000);
+    cd_disc(10, "Big", 40, 3, 32'h90000, 0); cd_ctl(32'h0A03);
+    packet(cdb(8'h00, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0), 16'hFFFE); chk(6, "16b the big disc: UNIT ATTENTION");
+    for (k = 0; k < 4; k = k + 1) begin
+        e = (k == 0) ? 0 : (k == 1) ? 32'h20001 : (k == 2) ? 32'h80000 : 32'h80003;
+        packet(cdb(8'h28, 0, e >> 24, e >> 16, e >> 8, e, 0, 0, 2, 0, 0, 0), 16'hFFFE); ok("16b READ of the big disc");
+        bad = 0;
+        for (n = 0; n < 4096; n = n + 1)
+            if (rb[n] !== ipat((k == 0) ? 0 : (k == 1) ? 1 : 2, (e & 32'hFFFF) * 4 + n / 512, n % 512)) bad = bad + 1;
+        if (rn != 4096 || bad) begin fail("16b the big disc's data"); $display("  sector %h: %0d bytes, %0d bad", e, rn, bad); end
+    end
+    cd_ctl(32'h0003); packet(cdb(8'h00, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0), 16'hFFFE); chk(6, "16b disc 0 back: UNIT ATTENTION");
 
     // ---- 13: a "too fragmented" entry does not load; no disc; the lock
     cd_ctl(32'h0303);
@@ -1012,11 +1171,26 @@ initial begin
     packet(cdb(8'h00, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0), 16'hFFFE); ok("14 menu: disc 0 ready");
     cpr(1, 0, d32); if (!d32[29] || d32[23:16] != 0 || !d32[31]) begin fail("14 menu: the BIOS's status: disc 0"); $display("  %h", d32); end
 
+`else
+    cd_ctl(32'h0009); cpw(1, 0, 32'h80000000);               // tables complete, locked
+`endif
+`ifdef FLOPPY
+    // ---- 19: the port locked: the menu changes the floppy, the BIOS cannot, blocks and "clear changed" still work
+    @(negedge clk); mn_fd = 1; mn_idx = 7; mn_ld = 1; @(negedge clk); mn_ld = 0; mn_fd = 0; repeat (5) @(negedge clk);
+    if (!mf_present || mf_cur != 7 || mn_cur != 0 || !mn_present) fail("19 the menu's floppy change (and the disc stays)");
+    cpw(1, 0, 32'h50001); cpw(1, 1, 32'h8); cpw(1, 0, 32'h50001); cpw(1, 1, 32'h310); cpr(1, 1, d32);
+    if (d32 != 32'h30074644) begin fail("19 locked: insert / eject ignored"); $display("  %h", d32); end
+    cpw(1, 0, 32'h50001); cpw(1, 1, 32'h4); cpr(1, 1, d32); if (d32 != 32'h10074644) fail("19 locked: clear changed");
+    fd_wrblk(9); fd_rdblk(9);
+    @(negedge clk); mn_fd = 1; mn_none = 1; mn_ld = 1; @(negedge clk); mn_ld = 0; mn_fd = 0; mn_none = 0; repeat (5) @(negedge clk);
+    if (mf_present || !mn_present) fail("19 the menu: no disk");
+`endif
+
     // ---- 15: the master as before
     hd_read(7, 2, "14 hard disk read");
 
     if (fails == 0) $display("tb_atapi: PASS"); else $display("tb_atapi: FAIL (%0d)", fails);
     $finish;
 end
-initial begin #2000000000; $display("tb_atapi: FAIL (timeout)"); $finish; end
+initial begin #4000000000; $display("tb_atapi: FAIL (timeout)"); $finish; end
 endmodule

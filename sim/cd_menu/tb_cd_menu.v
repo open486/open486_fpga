@@ -21,19 +21,24 @@ wire        close, ld_req, ld_none, nv_req, show, cb_we;
 wire [7:0]  ld_idx, nv_flags;
 wire [15:0] nv_ncrc;
 wire [31:0] nv_size;
-wire [11:0] t_a;
+wire [12:0] t_a;
+reg         f_ok = 0, f_present = 0;                        // (FLOPPY) the floppy drive: the table's second half
+reg  [7:0]  f_idx = 0;
+wire        ld_fd;
+reg         l_fd;
 reg  [31:0] t_q;
 wire [9:0]  cb_a;
 wire [8:0]  cb_d;
 cd_menu #(.CD_DISCS(32)) dut (.clk(clk), .rst_n(rst_n), .open(open), .close(close), .kev(kev), .kcode(kcode),
     .t_a(t_a), .t_q(t_q), .drv_ok(drv_ok), .m_present(m_present), .m_idx(m_idx),
+    .f_ok(f_ok), .f_present(f_present), .f_idx(f_idx), .ld_fd(ld_fd),
     .ld_req(ld_req), .ld_none(ld_none), .ld_idx(ld_idx),
     .nv_req(nv_req), .nv_flags(nv_flags), .nv_ncrc(nv_ncrc), .nv_size(nv_size),
     .show(show), .cb_we(cb_we), .cb_a(cb_a), .cb_d(cb_d));
 
 // ---------------------------------------------------------------- the drive's table, the character buffer
-reg [31:0] tram [0:1023];
-always @(posedge clk) t_q <= tram[t_a[9:0]];
+reg [31:0] tram [0:2047];
+always @(posedge clk) t_q <= tram[t_a[10:0]];
 reg [8:0] scr [0:863];
 always @(posedge clk) if (cb_we) scr[cb_a] <= cb_d;
 integer i, j, errors = 0;
@@ -74,7 +79,7 @@ integer n_close = 0, n_ld = 0, n_nv = 0;
 reg       l_none; reg [7:0] l_idx, l_fl; reg [15:0] l_crc; reg [31:0] l_size;
 always @(posedge clk) begin
     if (close) begin n_close = n_close + 1; open <= 1'b0; end      // (kbd_hotkey drops `open` the clock after)
-    if (ld_req) begin n_ld = n_ld + 1; l_none = ld_none; l_idx = ld_idx; end
+    if (ld_req) begin n_ld = n_ld + 1; l_none = ld_none; l_idx = ld_idx; l_fd = ld_fd; end
     if (nv_req) begin n_nv = n_nv + 1; l_fl = nv_flags; l_crc = nv_ncrc; l_size = nv_size; end
 end
 task wait_idle; begin repeat (3000) @(posedge clk); end endtask
@@ -129,7 +134,7 @@ function [8*64:1] pad16(input [8*64:1] s);
 endfunction
 
 initial begin
-    for (i = 0; i < 1024; i = i + 1) tram[i] = 0;
+    for (i = 0; i < 2048; i = i + 1) tram[i] = 0;
     disc(0, nam("Alpha"), 0, 1000);    disc(1, nam("beta"), 0, 1001);     disc(2, nam("Charlie"), 0, 1002);
     disc(3, nam("Delta"), 1, 1003);    disc(4, nam("Echo"), 0, 333333);   disc(5, nam("Foxtrot"), 0, 1005);
     disc(6, nam("Golf"), 0, 1006);     disc(7, nam("Hotel"), 0, 1007);    disc(8, nam("India"), 0, 1008);
@@ -141,14 +146,23 @@ initial begin
     // ---- open: Charlie in the drive and selected, Delta grey, more below
     do_open;
     if (!show) begin errors = errors + 1; $display("FAIL not shown after opening"); end
+`ifdef FLOPPY
+    expect_row(0, { " CD-ROM     Floppy A:", {51{" "}} }, "title");
+    expect_attr(0, 14, 2, "title: the floppy list not shown");
+`else
     expect_row(0, { " CD-ROM", {65{" "}} }, "title");
+`endif
     expect_attr(0, 1, 3, "title");
     expect_row(1, {72{" "}}, "row 1");
     expect_row(2, line(" ", pad16("(no disc)"), " "), "no disc");
     expect_row(3, line(" ", pad16("Alpha"), " "), "Alpha");
     expect_row(5, line(8'h10, pad16("Charlie"), " "), "Charlie in the drive");
     expect_row(9, line(" ", pad16("Golf"), 8'h19), "Golf, more below");
+`ifdef FLOPPY
+    expect_row(11, { " ", 8'h18, 8'h19, " select  ", 8'h1B, 8'h1A, " CD-ROM / floppy  Enter load  Esc close", {21{" "}} }, "help");
+`else
     expect_row(11, { " ", 8'h18, 8'h19, " select  Enter load  Esc close", {39{" "}} }, "help");
+`endif
     expect_sel(5, pad16("Charlie"), "open");
     expect_attr(6, 3, 2, "Delta grey"); expect_attr(6, 70, 0, "the arrow column"); expect_attr(4, 3, 0, "beta");
     expect_attr(5, 0, 1, "selected from column 0"); expect_attr(5, 69, 1, "selected to column 69");
@@ -211,7 +225,7 @@ initial begin
 
     // ---- long names: 55 characters in full, 64 in full, 64 + the "longer" flag: "..." in columns 64-66
     drv_ok = 1; m_present = 1; m_idx = 1;
-    for (i = 0; i < 1024; i = i + 1) tram[i] = 0;
+    for (i = 0; i < 2048; i = i + 1) tram[i] = 0;
     disc(0, nam("Alpha"), 0, 2000);
     disc(1, nam("Microsoft Windows 2000 Professional SP4 OEM [X05-07175]"), 0, 2001);
     disc(2, nam("The Elder Scrolls Chapter Two - Daggerfall (1996) Collector's Ed"), 0, 2002);
@@ -229,6 +243,37 @@ initial begin
         errors = errors + 1; $display("FAIL Enter on the cut name: disc %0d CRC %04x size %0d, want 3 %04x 2003", l_idx, l_crc, l_size, crc32b(3));
     end
 
+`ifdef FLOPPY
+    // ---- the floppy list: Right / Left / Tab, its own drive, slots and record; the CD's list as it was
+    for (i = 0; i < 2048; i = i + 1) tram[i] = 0;
+    disc(0, nam("Alpha"), 0, 2000); disc(1, nam("Bravo"), 0, 2001);
+    disc(32, nam("Boot disk"), 0, 2880); disc(33, nam("Odd size"), 1, 721); disc(34, nam("Setup 1"), 0, 3360); disc(35, nam("Setup 2"), 0, 3360);
+    m_idx = 1; f_ok = 1; f_present = 1; f_idx = 2;
+    do_open; expect_sel(4, pad16("Bravo"), "the CD's list first");
+    key(9'h174);
+    expect_sel(5, pad16("Setup 1"), "Right: the floppy list, its disk");
+    expect_attr(0, 1, 2, "title: the CD's list not shown"); expect_attr(0, 14, 3, "title: the floppy list");
+    expect_row(2, line(" ", pad16("(no disk)"), " "), "no disk");
+    expect_row(5, line(8'h10, pad16("Setup 1"), " "), "Setup 1 in the drive");
+    expect_attr(4, 3, 2, "Odd size grey"); expect_row(7, {72{" "}}, "four images");
+    key(9'h175); expect_sel(3, pad16("Boot disk"), "Up skips the grey one");
+    key(9'h16B); expect_sel(4, pad16("Bravo"), "Left: the CD's list");
+    key(9'h00D); expect_sel(5, pad16("Setup 1"), "Tab: the floppy list");
+    key(9'h172); key(9'h15A);
+    expect_n(1, 1, 1, "Enter Setup 2");
+    if (l_fd !== 1'b1 || l_none !== 1'b0 || l_idx !== 8'd3 || l_fl !== 8'd1 || l_crc !== crc32b(35)) begin
+        errors = errors + 1; $display("FAIL Enter Setup 2: floppy %b none %b disk %0d flags %0d CRC %04x", l_fd, l_none, l_idx, l_fl, l_crc);
+    end
+    f_idx = 3; do_open; expect_sel(6, pad16("Setup 2"), "opened again: the floppy list"); key(9'h16C); key(9'h05A);
+    expect_n(1, 1, 1, "Enter no disk");
+    if (l_fd !== 1'b1 || l_none !== 1'b1 || l_fl !== 8'd0) begin errors = errors + 1; $display("FAIL Enter no disk: %b %b %0d", l_fd, l_none, l_fl); end
+    f_present = 0; drv_ok = 0;                                  // (the CD-ROM drive off: the floppy's list is still there)
+    do_open; expect_sel(2, pad16("(no disk)"), "no disk in"); expect_row(3, line(" ", pad16("Boot disk"), " "), "the CD-ROM drive off");
+    key(9'h16B); expect_row(3, {72{" "}}, "Left: the CD-ROM drive off"); drv_ok = 1; key(9'h076);
+    do_open; key(9'h175); key(9'h15A);
+    if (l_fd !== 1'b0 || l_idx !== 8'd0 || l_crc !== crc32b(0)) begin errors = errors + 1; $display("FAIL the CD's list: floppy %b disc %0d", l_fd, l_idx); end
+    f_ok = 0; do_open; key(9'h174); expect_row(3, {72{" "}}, "no floppy drive: no list"); key(9'h05A); expect_n(1, 0, 0, "no floppy drive: Enter");
+`endif
     if (errors == 0) $display("tb_cd_menu: PASS"); else $display("tb_cd_menu: FAIL (%0d)", errors);
     $finish;
 end

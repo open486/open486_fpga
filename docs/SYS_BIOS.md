@@ -26,9 +26,10 @@ E000h-FFFFh.
 | `inc/sys.inc` | BDA / EBDA layout, ports, the INT frame (`INT_ENTER` / `INT_LEAVE`: DS, ES, PUSHAD, FS; 32-bit registers preserved) |
 | `post.S` | reset path, POST, option ROMs, messages |
 | `kbc.S`, `keyboard.S`, `keytab.S` | 8042, INT 09h (scan code set 1 via the 8042 translation, E0/E1, Pause, Ctrl+Break, SysReq, Alt+keypad), INT 16h |
-| `disk.S` | IDE (PIO, polled, LBA28 / CHS), INT 13h (drive 80h, EDD 41h-48h), INT 40h (no floppy), INT 76h |
+| `disk.S` | IDE (PIO, polled, LBA28 / CHS), INT 13h (drive 80h, EDD 41h-48h), INT 40h, INT 76h |
+| `floppy.S` | drive A: from images: INT 13h drive 00h, POST, its boot sector ([FLOPPY.md](FLOPPY.md)) |
 | `cd.S`, `cdboot.S` | the CD-ROM drive's discs at POST; CD boot (El Torito), INT 13h for the CD's drive, 4Bh |
-| `boot.S` | INT 19h (the boot order: hard disk / CD-ROM), INT 18h, the F11 boot menu |
+| `boot.S` | INT 19h (the boot order: hard disk / CD-ROM / floppy), INT 18h, the F11 boot menu |
 | `int15.S` | INT 15h (A20, 4Fh, 83h/86h, 87h, 88h, C0h/C1h, C2h mouse, E801h, E820h, 80h-82h/85h/90h/91h) and INT 74h |
 | `time.S` | INT 08h, INT 1Ah, INT 70h |
 | `misc.S` | INT 02h, 05h, 11h, 12h, 14h/17h stubs, 71h, 75h, unused IRQs |
@@ -212,7 +213,8 @@ after `clock_save`'s scan) - a later Setup F10 writes a newer record with byte 1
 
 `boot.S`, `cdboot.S` (since 10 Dec 2026, step 2 of the CD-ROM design).
 - **Boot order**: Setup's "Boot order" row, `Hard disk, CD-ROM` (default) / `CD-ROM, Hard disk`: CMOS 43h bit 2 (kept in
-  the type 1 flash record with 43h; older BIOS builds ignore the bit). There is no floppy drive, so only these two.
+  the type 1 flash record with 43h; older BIOS builds ignore the bit). Bits 4-2 since 26 Dec 2026: with the
+  floppy drive ([FLOPPY.md](FLOPPY.md)) all six orders of the three; 0 and 1 are these two, the floppy last.
 - **F11** at the POST hold ("DEL: Setup   F11: boot menu"; the hold reads keys with INT 16h 10h / 11h, which report F11):
   a text screen with the two devices in the boot order, the CD-ROM with its disc's name; a device that cannot boot (no
   hard disk, "no disc", the drive off or absent) is grey and cannot be selected. Enter: E_BOOT1 (EBDA F9h) = that
@@ -279,8 +281,8 @@ settings) takes the CMOS block, else the newest flash record (and writes it to C
 
 CMOS 40h-4Fh, copied to the EBDA at POST (`settings.S`): 40h signature 56h ('V'), 41h version 1, 42h flags (bit 0:
 NumLock on at boot, bit 1: quick boot - 0.5 s instead of the 5 s logo hold; default 0), 43h bit 0: hard disk size
-Bitstream (0 = Auto, the default; kept in the flash record with 44h), bit 1: the CD-ROM drive off, 44h-45h reserved
-for Sound Blaster IRQ/DMA, NE2000, cache / write combining, 46h bit 0 a CD disc chosen, 47h-48h its name's CRC-16,
+Bitstream (0 = Auto, the default; kept in the type 1 flash record), bit 1: the CD-ROM drive off, bits 4-2: the boot order, 44h-45h the
+floppy disk's name's CRC-16, 4Dh bit 0 a floppy disk chosen (a type 4 flash record), 46h bit 0 a CD disc chosen, 47h-48h its name's CRC-16,
 49h-4Ch its size (a type 3 flash record), 4Eh/4Fh checksum (16-bit sum of 40h-4Dh, high byte first). Written by
 Setup. Resets and restarts keep it (and the clock); a power-off or bitstream load does not. A valid block wins; without
 one the newest flash record supplies the block **and the date and time it was saved with**; without that: defaults.
@@ -315,10 +317,11 @@ What the hardware guarantees, whatever software writes to the port:
   S25FL-S stays busy with P_ERR / E_ERR) is cleared with CLSR + WRDI.
 
 Records (`nv.S`): 16 bytes (aligned: one ECC unit), 256 per block: 'VS', type, ..., sequence number (16 bits, one
-count for both types), ..., CRC-16. Type 1 (settings): flags, year, century, month, day, hour, minute (BCD), CMOS 43h /
-44h. Type 2 (display position, since 1 Dec 2026; older BIOS builds skip it): the ten values + 16, 5 bits each, in
+count for all types), ..., CRC-16. Type 1 (settings): flags, year, century, month, day, hour, minute (BCD), CMOS 43h.
+Type 2 (display position, since 1 Dec 2026; older BIOS builds skip it): the ten values + 16, 5 bits each, in
 bytes 6-12. Type 3 (the CD-ROM disc, since 10 Dec 2026; older builds skip it): CMOS 46h in byte 3, 47h-4Ch in 6-11,
-byte 12 = 1 when the disc menu's hardware wrote it.
+byte 12 = 1 when the disc menu's hardware wrote it. Type 4 (the floppy disk, since 26 Dec 2026; older builds skip it): CMOS 4Dh
+in byte 3, 44h-45h in 6-7, byte 12 as type 3.
 The newest valid record of each type counts. A save appends and reads back (three tries); a full block
 is left alone and the *other* one is erased, takes the other types' newest records first, then the new one - so a
 power cut at any point leaves the previous record (an erase-then-cut can lose the other type's copy). One erase per 256 saves (100,000 cycles). POST reads both blocks
@@ -367,7 +370,7 @@ again. Vivado's flash scripts erase only the sectors of their file, so the recor
 - CD boot: `sim/sysbios` `make boottests QUICK=1 DEFINES=UART_KBD` (`bios/sys/test/boottest.S`, one program for the
   hard disk and every kind of boot image; the discs from `bios/sys/test/mkiso.py`, ISO 9660 + El Torito written from
   the specifications; the cards: BOOT_CARDS in `mkcddisk.py`, the disc's clusters in two runs out of order): `noemu`,
-  `floppy` (1.44 MB), `fd288`, `hdemu`, `nonboot` (no boot record), `noentry` (entry not bootable), `nodisc`, `hdfirst`
+  `floppy` (1.44 MB), `fd288` (the CD's 2.88 MB emulation; the floppy test's card is `fd2880`), `hdemu`, `nonboot` (no boot record), `noentry` (entry not bootable), `nodisc`, `hdfirst`
   (the default order), and typed keys: `f11` (F11, the CD), `f11hd` (F11, the hard disk), `f11esc` (F11, Esc). The
   program compares how it was started (DL, 4Bh 01h) with the card's expectation (sector 17) and checks the drive's
   INT 13h answers (see the file's header). The same discs boot in QEMU (SeaBIOS) as the same kinds with the same drive
@@ -401,10 +404,8 @@ again. Vivado's flash scripts erase only the sectors of their file, so the recor
 
 ## Known limitations
 
-- No floppy controller (INT 13h for drives 00h-7Fh: reset OK, "no drive" otherwise; INT 40h
-  the same), no serial or printer ports (INT 14h / 17h return time-outs), no APM, PnP or PCI
-  BIOS, no El Torito - as the Bochs BIOS was configured.
-- Boot device: hard disk 80h only.
+- No floppy controller: drive A: exists only through INT 13h, from an image on the card (docs/FLOPPY.md). Programs that use
+  the ports 3F0h-3F7h find nothing. No serial or printer ports (INT 14h / 17h return time-outs), no APM, PnP or PCI BIOS.
 - No battery: the clock stops at power-off and comes back with the time it was last saved - the last Setup F10 or
   restart ("Settings flash") - or the bitstream's date if nothing was saved.
 - QEMU shows FreeDOS "suspect partition ... 64-15-63 instead of 65-15-63" for its USB image: the

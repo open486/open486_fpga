@@ -87,6 +87,26 @@ for card in list(range(2000000, 140000000, 977777)) + [60518400, 62333952, 77445
     assert min(card, m.HDS_CAP) - e < 63 * 32640, card
 PY
 
+# 2c. floppy images: listed on their own, with their kind; a wrong size and a write protected one say so; add / remove
+rm -f fl.img; truncate -s 4G fl.img; truncate -s 1474560 "Boot disk.img"; truncate -s 1720320 dmf.IMA; truncate -s 1000000 odd.img
+python3 "$T" setup fl.img --pc-size 2G --pc-fs none --yes a.iso > fl0.out 2>&1
+python3 "$T" add fl.img --force-device "Boot disk.img" dmf.IMA odd.img > fl1.out 2>&1
+python3 - "$T" <<'PY'
+import sys, importlib.util
+s = importlib.util.spec_from_file_location('sdcard', sys.argv[1]); m = importlib.util.module_from_spec(s); s.loader.exec_module(m)
+d = m.Disk('fl.img', write=True); f = m.Fat32(d, m.find_cdroms(d)['start'])
+for e in f.entries():
+    if e['name'] == 'Boot disk.img':
+        o = e['slots'][-1]; b = bytearray(d.read(o, 32)); b[11] |= 1; d.write(o, bytes(b))
+d.sync()
+PY
+python3 "$T" show fl.img > fl2.out 2>&1
+grep -q "Floppies (0):" fl0.out && grep -q "Floppies (3):" fl2.out && grep -q "Discs (1):" fl2.out && ! grep -q "note:" fl1.out \
+    && grep -q "Boot disk.img  *1.44 MB  (write protected)" fl2.out && grep -q "dmf.IMA  *1.68 MB$" fl2.out \
+    && grep -q "odd.img .*cannot be used" fl2.out && ok "floppies: listed, kinds, notes" || bad "floppies: $(cat fl1.out fl2.out)"
+python3 "$T" remove fl.img --force-device dmf.IMA > /dev/null 2>&1; python3 "$T" show fl.img | grep -q "Floppies (2):" \
+    && ok "floppies: remove" || bad "floppies: remove"
+
 # 3. read back through the kernel (udisks, read-only loop), if available
 if command -v udisksctl > /dev/null; then
     L=$(udisksctl loop-setup -r -f c_fat32.img 2>/dev/null | grep -o '/dev/loop[0-9]*')

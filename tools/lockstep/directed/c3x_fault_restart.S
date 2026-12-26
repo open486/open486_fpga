@@ -535,7 +535,7 @@ app:    mov     ax, 0x4B                        # DS: the far pointers
         SETSP   0x1002
         ARM     2, SBASE
         push    dword ptr ds:[0x180]
-        SETSP   0x0001
+        SETSP   0x0004                          # (was 1: a push across the 64 KB limit is #SS on a 486; QEMU does not check)
         ARM     2, SBASE
         push    dword ptr ds:[0x180]
         mov     bp, 0x3000                      # ENTER

@@ -3,11 +3,12 @@
 # The F11 boot menu (from logo.S's POST hold), drawn with Setup's routines and constants (setup.S: included before
 # this file - the assembler takes a constant it has not seen yet for a memory operand).
 
-# The boot devices in the boot order on a text screen like Setup's; the CD-ROM with its disc's name ("no disc" greyed:
-# it cannot be chosen, nor a missing hard disk). Up / Down, Enter boots the one selected once (E_BOOT1: INT 19h tries
+# The boot devices in the boot order on a text screen like Setup's; the CD-ROM and the floppy with their disc's name ("no
+# disc" greyed: it cannot be chosen, nor a missing hard disk; the floppy only where the bitstream has it). Up / Down, Enter boots the one selected once (E_BOOT1: INT 19h tries
 # it first; the order is not changed), Esc boots in the order. Working copy in E_TMP.
         .set BM_SEL,  E_TMP + 0x20      # the line selected
-        .set BM_DEV,  E_TMP + 0x21      # the devices, in order (2 bytes)
+        .set BM_DEV,  E_TMP + 0x21      # the devices, in order (3 bytes)
+        .set BM_N,    E_TMP + 0x24      # how many
         .set BM_ROW,  SU_R0 + 2         # the first device's row
         .set SU_GREY, 0x18              # dark grey on blue: a device that cannot boot
 boot_menu:
@@ -19,17 +20,29 @@ boot_menu:
         push    ds
         pop     fs
         mov     byte ptr ds:[E_LOGO], 0         # (the logo is gone)
-        mov     ax, 0x0201                      # hard disk, CD-ROM; or the other way round
-        test    byte ptr ds:[E_SETTINGS + 3], 0x04
-        jz      1f
-        xchg    al, ah
-1:      mov     ds:[BM_DEV], ax
-        mov     byte ptr ds:[BM_SEL], 1         # the first one that can boot
-        mov     cl, 0
-        call    bm_ok
-        jc      2f
         mov     byte ptr ds:[BM_SEL], 0
-2:      call    su_frame0
+        mov     al, ds:[E_SETTINGS + 3]
+        call    boot_order
+        xor     bx, bx
+        mov     cx, 3
+1:      mov     al, cs:[si]
+        inc     si
+        cmp     al, 3
+        jne     11f
+        cmp     byte ptr ds:[E_FD_STAT], 0
+        je      12f
+11:     mov     ds:[BM_DEV + bx], al
+        inc     bx
+12:     loop    1b
+        mov     ds:[BM_N], bl
+        mov     cl, bl                          # the first one that can boot
+2:      dec     cl
+        js      21f
+        call    bm_ok
+        jc      2b
+        mov     ds:[BM_SEL], cl
+        jmp     2b
+21:     call    su_frame0
         mov     dx, SU_LEFT
         mov     bl, SU_TITLE
         lea     si, msg_bm_title
@@ -39,17 +52,17 @@ boot_menu:
         lea     si, msg_bm_keys
         call    su_str
         mov     dh, SU_R0
-        mov     ch, SU_R0 + 6
+        mov     ch, SU_R0 + 7
         lea     si, msg_bm_box
         call    su_box
-        mov     dx, ((SU_R0 + 5) << 8) + SU_LCOL
+        mov     dx, ((SU_R0 + 6) << 8) + SU_LCOL
         mov     bl, SU_ATTR
         lea     si, msg_bm_note
         call    su_str
 3:      xor     cl, cl                          # the lines
 4:      call    bm_item
         inc     cl
-        cmp     cl, 2
+        cmp     cl, ds:[BM_N]
         jb      4b
 31:     mov     ah, 0x11                        # a key, or a disc the CD-ROM menu changed (the lines again)
         int     0x16
@@ -64,14 +77,18 @@ boot_menu:
         je      6f
         cmp     al, 13                          # Enter: this one
         je      5f
-        cmp     ah, 0x48                        # Up / Down: the other one, if it can boot
+        mov     ch, -1                          # Up / Down: the next one that can boot, if any
+        cmp     ah, 0x48
         je      41f
+        mov     ch, 1
         cmp     ah, 0x50
         jne     3b
 41:     mov     cl, ds:[BM_SEL]
-        xor     cl, 1
+42:     add     cl, ch
+        cmp     cl, ds:[BM_N]
+        jae     3b
         call    bm_ok
-        jc      3b
+        jc      42b
         mov     ds:[BM_SEL], cl
         jmp     3b
 5:      mov     cl, ds:[BM_SEL]
@@ -97,7 +114,15 @@ bm_ok:  push    bx
         jz      8f
         clc
         ret
-1:      cmp     byte ptr ds:[E_CD_STAT], 3
+1:      cmp     al, 3
+        jne     2f
+        cmp     byte ptr ds:[E_FD_STAT], 2
+        jne     8f
+        cmp     byte ptr ds:[E_FD_CUR], 0xFF
+        je      8f
+        clc
+        ret
+2:      cmp     byte ptr ds:[E_CD_STAT], 3
         jne     8f
         cmp     byte ptr ds:[E_CD_CUR], 0xFF
         je      8f
@@ -136,7 +161,20 @@ bm_item:
         jnz     7f
         lea     si, msg_bm_hdnone
         jmp     7f
-3:      lea     si, msg_bm_cd
+3:      cmp     al, 3
+        jne     31f
+        lea     si, msg_bm_fd
+        call    su_puts
+        lea     si, msg_bm_fdnone               # (no images / no disk)
+        cmp     byte ptr ds:[E_FD_STAT], 2
+        jne     7f
+        lea     si, msg_bm_nodisk
+        mov     al, ds:[E_FD_CUR]
+        cmp     al, 0xFF
+        je      7f
+        add     al, FD_SLOT
+        jmp     4f
+31:     lea     si, msg_bm_cd
         call    su_puts
         lea     si, msg_bm_cdnone               # (not in this bitstream / off / no disc)
         mov     al, ds:[E_CD_STAT]
@@ -151,7 +189,7 @@ bm_item:
         je      7f
         cmp     byte ptr ds:[E_CD_STAT], 3
         jne     7f
-        call    cd_ident                        # the disc's name: what fits before the box's edge, "..." when cut
+4:      call    cd_ident                        # the disc's name: what fits before the box's edge, "..." when cut
         mov     cx, SU_LEFT + SU_WIDTH - 3 - (SU_LCOL + 9)
         call    cd_fit
         pushf
@@ -192,6 +230,9 @@ msg_bm_note:    .asciz "Once: the boot order in Setup stays as it is."
 msg_bm_hd:      .asciz " Hard disk "
 msg_bm_hdnone:  .asciz " Hard disk: none "
 msg_bm_cd:      .asciz " CD-ROM: "
+msg_bm_fd:      .asciz " Floppy: "
+msg_bm_fdnone:  .asciz "no disk images on the card "
+msg_bm_nodisk:  .asciz "no disk "
 msg_bm_cdnone:  .asciz "not in this bitstream "
 msg_bm_cdoff:   .asciz "off "
 msg_bm_nodisc:  .asciz "no disc "

@@ -42,7 +42,7 @@ reg  [1:0]  r_k, r_sz;
 reg  [4:0]  r_op, r_cnt;
 reg  [31:0] r_a, r_b;
 reg  [5:0]  r_fin;
-reg  [3:0]  st;                         // 0 idle; ALU 1; MUL 1-4; DIV 1, 7, 8 setup, 2 overflow, 5 iterate, 6, 9 fix-up
+reg  [3:0]  st;                         // 0 idle; ALU 1, 10; MUL 1-4; DIV 1, 7, 8 setup, 2 overflow, 5 iterate, 6, 9 fix-up
 reg  [31:0] n_hi, n_lo, dvs;            // DIV setup: the dividend (2n bits), the divisor (sign-extended)
 reg         sn, sd, nz;
 reg  [31:0] fq, fr;                     // DIV: quotient / remainder with their signs
@@ -59,7 +59,7 @@ assign fm = r_al ? a_fm : m_fm;
 // ALU
 wire [31:0] alu_r;
 wire [5:0]  alu_f, alu_m;
-cpu_alu alu(.op(r_op), .sz(r_sz), .a(r_a), .b(r_b), .cnt(r_cnt), .flags_in(r_fin), .result(alu_r), .flags_out(alu_f), .fmask(alu_m));
+c3_slowalu alu(.op(r_op), .sz(r_sz), .a(r_a), .b(r_b), .cnt(r_cnt), .flags_in(r_fin), .result(alu_r), .flags_out(alu_f), .fmask(alu_m));
 
 // multiplier: 33 x 33 signed (unsigned MUL: zero-extended operands)
 reg  signed [32:0] m_a, m_b;
@@ -78,7 +78,8 @@ always @(posedge clk or negedge rst_n) begin
         done <= 1'b0;
         if(start) begin st <= kind == K_MUL ? 4'd2 : 4'd1; de <= 1'b0; end    // (cyc: MUL's operands are prepared at start)
         else case(st)
-        4'd1: if(r_k == K_ALU) begin st <= 4'd0; done <= 1'b1; end else st <= r_k == K_MUL ? 4'd2 : 4'd7;
+        4'd1: if(r_k == K_ALU) st <= 4'd10; else st <= r_k == K_MUL ? 4'd2 : 4'd7;
+        4'd10: begin st <= 4'd0; done <= 1'b1; end
         4'd7: st <= 4'd8;
         4'd8: st <= 4'd2;
         4'd2: if(r_k == K_MUL) st <= 4'd3; else st <= 4'd5;
@@ -96,7 +97,7 @@ always @(posedge clk or negedge rst_n) begin
     end
 end
 
-assign dnx = (st == 4'd1 && r_k == K_ALU) || st == 4'd4 || st == 4'd9;
+assign dnx = st == 4'd10 || st == 4'd4 || st == 4'd9;
 wire [31:0] ah8 = { 24'd0, r_a[15:8] };
 wire [7:0]  aad_s = r_a[7:0] + p[7:0];
 wire [31:0] sa = sext(r_a, r_sz), sb = sext(r_b, r_sz);
@@ -107,8 +108,9 @@ always @(posedge clk) begin
         r_k <= kind; r_op <= op; r_sz <= sz; r_a <= a; r_b <= b; r_cnt <= cdh ? dh[4:0] : cnt; r_fin <= fin;
         r_al <= kind == K_ALU;
     end
-    // ALU result (st 1)
-    if(st == 4'd1 && r_k == K_ALU) begin a_lo <= alu_r; a_fl <= alu_f; a_fm <= alu_m; end
+    // ALU result: (sys100 X1) after two clocks (st 1, 10) - build_pc.tcl gives r_* -> a_lo / a_fl / a_fm two clocks, so these
+    // registers may be loaded in st 10 only
+    if(st == 4'd10) begin a_lo <= alu_r; a_fl <= alu_f; a_fm <= alu_m; end
     // MUL: the operands at start (cyc: was st 1), st 2 product, st 3 product register, st 4 flags
     if(start && kind == K_MUL) begin
         case(op)
@@ -182,4 +184,12 @@ always @(posedge clk) begin
     end
 end
 wire _unused = &{ 1'b0, it[5], 1'b0 };
+// synthesis translate_off
+// (X1) the two-clock path's rule: the ALU's inputs did not change at the last clock edge before the result is taken
+reg [77:0] rx_q;
+always @(posedge clk) begin
+    rx_q <= { r_op, r_sz, r_a, r_b, r_cnt[0], r_fin };
+    if(rst_n && st == 4'd10 && rx_q !== { r_op, r_sz, r_a, r_b, r_cnt[0], r_fin }) $display("[c3] ERROR %0t slow ALU inputs moved", $time);
+end
+// synthesis translate_on
 endmodule

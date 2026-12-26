@@ -403,7 +403,10 @@ R['TSW'] = [U('MOV', sz='B32', rd='T6', bsel='IMM', imm='SYSV', cnst=5),        
            sum([[lin_ld('T0', 'T6', 0x48 + 4 * r, sz='B16'), U('MOVSR', op=2, sz='B16', rb='T0', sr=r)] for r in (0, 2, 3, 4, 5)], []) + [
             U('MOVCR', op=8), U('WRFL', op=7, sz='B32', rb='T7'),               # CR0.TS; EFLAGS
             U('UBR', op=13, ser=1)] + \
-           sum([segload(r, n) for n, r in enumerate((2, 0, 3, 4, 5))], []) + [
+           segload(2, 0) + [U('UBR', op=13, ser=1)] + \
+           sum([segload(r, n + 1) for n, r in enumerate((0, 3, 4, 5))], []) + [
+            # (seglim) a second checkpoint behind SS: the undo of a later segment's fault put the null SS back, and the
+            # fault's delivery in the new task pushed through it (base 0; with limit checks: #SS, #DF)
             # (the raw selectors first, the checkpoint: a fault in the segment loads is the new task's, as QEMU)
             U('UBR', op=11, ra='T2', bt='ep', ser=1), U('NOP', jmp='fj'),
             pushv('B32', imm='ERR', eve=1, label='ep'),                           # an event's error code

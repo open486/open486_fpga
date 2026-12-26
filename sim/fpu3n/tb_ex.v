@@ -2,7 +2,7 @@
 // request whenever rdy allows (random gaps), results matched by tag, out of order.
 //   ops 0-10: against fpu_arith (core 2's arithmetic), one at a time beforehand; CMP / UCMP: against fpu3.v's cmp
 //   (cc when no IE; IE / DE by the x87 rules); CVT: exact integer -> extended; FIST: fpu_arith's RNDINT_ND, then the
-//   integer and its range; LDF: fpu3.v's sng2ext / dbl2ext.
+//   integer and its range. (Op 15, LDF, is gone: the control half converts m32 / m64 loads itself.)
 //   iverilog -g2012 -o tb sim/fpu3n/tb_ex.v hw/rtl/fpu/fpu_arith.v hw/rtl/fpu3/fpu3n_dp.v hw/rtl/fpu3/fpu3n_div.v \
 //            hw/rtl/fpu3/fpu3n_ex.v
 //   vvp tb +n=20000 +seed=1
@@ -218,8 +218,8 @@ initial begin
         opsel = ($random(seed) & 32'h7FFF_FFFF) % 100;
         // mostly the common ops (the pipeline), the rest spread
         o = (opsel < 30) ? (($random(seed) & 1) ? 5'd0 : 5'd1) : (opsel < 50) ? 5'd2 : (opsel < 56) ? 5'd5 :
-            (opsel < 64) ? 5'd11 + ($random(seed) & 1) : (opsel < 70) ? 5'd13 : (opsel < 76) ? 5'd14 :
-            (opsel < 84) ? 5'd15 : ($random(seed) & 32'h7FFF_FFFF) % 11;
+            (opsel < 64) ? 5'd11 + ($random(seed) & 1) : (opsel < 70) ? 5'd13 : (opsel < 84) ? 5'd14 :
+             ($random(seed) & 32'h7FFF_FFFF) % 11;
         x = rval(($random(seed) & 1) ? 10 : -1); y = rval(($random(seed) & 1) ? 10 : -1);
         if (o <= 1 && ($random(seed) & 3) == 0) begin y = x; y[79] = $random(seed); y[20:0] = $random(seed); end
         v_cw[i] = { 4'h0, $random(seed) } & 16'h0F3F | 16'h0040;
@@ -247,17 +247,6 @@ initial begin
         if (o == 14) begin                      // FIST: m16 / m32 / m64 / BCD, values near the ranges
             v_fmt[i] = $random(seed) & 3;
             if (($random(seed) & 3) != 0) x[78:64] = 15'd16383 + (($random(seed) & 32'h7FFF_FFFF) % 70) - 4;
-        end
-        if (o == 15) begin                      // LDF: m32 / m64 bit patterns, with every class
-            v_fmt[i] = 1 + ($random(seed) & 1);
-            x = { $random(seed), $random(seed), $random(seed) };
-            case ($random(seed) & 7)
-            0: if (v_fmt[i] == 1) x[30:23] = 0; else x[62:52] = 0;
-            1: if (v_fmt[i] == 1) x[30:23] = 8'hFF; else x[62:52] = 11'h7FF;
-            2: if (v_fmt[i] == 1) x[30:0] = 0; else x[62:0] = 0;
-            3: if (v_fmt[i] == 1) begin x[30:23] = 8'hFF; x[22:0] = 0; end else begin x[62:52] = 11'h7FF; x[51:0] = 0; end
-            default: ;
-            endcase
         end
         v_op[i] = o; v_a[i] = x; v_b[i] = y;
     end

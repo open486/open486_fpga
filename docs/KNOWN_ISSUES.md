@@ -1,5 +1,49 @@
 # Known issues
 
+## Data-segment limits are not checked: Windows 95 hangs with MDM running (OPEN, 23 Dec 2026)
+
+**Fault (ours):** core 3 does not check the segment limit or type on ordinary data accesses (CORE3_BUILD.md, "Deviations
+and known gaps"). A 486 checks every one and raises #GP(0) / #SS(0).
+
+**Seen:** the CrystalMark CPU / disk test and the clock stop, the mouse still moves; "Mdm" (Visual Studio's Machine Debug
+Manager) is "Not responding", once with an `<unknown>` program. Three hangs captured on ck_FXA over JTAG, all in one loop in KERNEL32
+(4.00.950 B, md5 42f7f51c...): `BFF91765 mov eax, es:[0]` / `BFF9176B jmp BFF91765`, EAX = 00C90F9E (the real-mode
+vector 0). The code (process list, a 16-bit process whose record is not valid) reads address 0 to raise a fault that its
+caller's handler takes. ES = 013F: base 0, limit FFFFh, access F7h, B = 1 - an expand-down data segment, valid from 10000h
+up - so on a 486 the read always faults, whatever the page tables say. Here only paging protects address 0, and
+Windows has page 0 mapped for ring 3 at times: the read succeeds and the loop never ends.
+
+**QEMU is no reference for this:** it skips the same check (CPU_DIFFERENCES.md) and hangs at the same address, so its hang
+says nothing about whether Windows or the CPU is at fault (a program that lists the processes without a pause while DOS
+programs start hung 3 of 3 emulated PCs).
+
+**Fix (to do):** limit (expand-up and expand-down, B, G) and type checks on data accesses in core 3, with self-checking
+directed tests against the 486 manual's rules (not QEMU lockstep).
+
+**Temporary workaround (hides the fault, not a fix):** one byte of KERNEL32.DLL (that version only: 414,208 bytes, md5
+42f7f51ca7c125f8308f61834de94e24), file offset 20B6Ah: 00 -> C0. The loop then reads C0000000h, which paging never opens to
+ring 3. Patched md5 8dae4330f5e182a200a6b78e8e897889; the same test ran 7 minutes on 2 emulated PCs without a hang. On the
+test PC's card since 23 Dec 2026, the original beside it as `C:\WINDOWS\SYSTEM\KERNEL32.ORG`; not yet run on the board.
+To undo, in MS-DOS mode (not a DOS window): `copy C:\WINDOWS\SYSTEM\KERNEL32.ORG C:\WINDOWS\SYSTEM\KERNEL32.DLL`. **Put the original back
+before testing the fix**, or the test proves nothing. Other programs that rely on a limit fault are not helped.
+Do not distribute the patched file (it is Microsoft's).
+
+## Whole-line reads: blue screens and misread files at start-up (OPEN, switched off 23 Dec 2026)
+
+Builds where the CPU takes a cache line whole from the bridge (`avm_line_v`: ck_LINEA, ck_NOPFR, ck_FXL) failed in 4 of ~13
+restarts on the board (blue screens, a black screen, "HIMEM.SYS missing or corrupted"); builds without it in 0 of ~33.
+The three fixes of 23 Dec (below) did not cure it (ck_FXL has them), simulation shows nothing, cause unknown. pc_soc.v
+ties `avm_line_v` to 0. An SD misread is not fully excluded.
+
+## Three fixes of 23 Dec 2026 (FIXED, on the board in ck_FXA)
+
+- **x87 snapshot (c3_fpu.v):** the snapshot to the CPU was sent only when it differed from the last; its instruction count has
+  6 bits, so after exactly 64 instructions with the same status word none was sent and FNSTSW AX / FWAIT waited for good.
+  The board froze in a screen saver (ck_NOLNA). Now sent whenever something was started. Test: `directed/c3x_x87_snap64.S`.
+- **Stale code through an alias (c3_mem.v, c3_commit.v):** a store to code already fetched was recognised by its linear address
+  only; a store through another linear address of the same page left old bytes in the pipeline. Now by the physical address.
+- **DDR3 bridge restart (ddr3_bridge.v):** the restart fix described at the change in the file.
+
 ## DirectDraw: what stays DirectDraw's own (CPU) work (open, by design, 14 Dec 2026)
 
 The HAL (ARTYSVGA + ARTYDD32.DLL, docs/DIRECTDRAW.md) does fills and copies between video-memory surfaces, and
@@ -437,15 +481,15 @@ ENABLE bit 5 / VBE 4F08h); a Windows-only restart does not reset the hardware, s
 6-bit palette values are still taken as 8-bit somewhere. Fix to try: Disable sets the DAC back to
 6 bits. A full reset (BTN0) clears it.
 
-## ISA DMA writes are not snooped by the CPU caches
+## ISA DMA writes were not snooped by the CPU caches (FIXED on core 3, sys100r, 26 Dec 2026; not yet on the board)
 
-The L1 data cache (`cpu_dcache.v`, as ao486's before it) does not watch DMA writes (a real 486
-invalidates the lines). After a DMA transfer into memory (Sound Blaster recording; there is no
-floppy controller), the CPU can read stale cached bytes of that buffer until the lines are
-replaced. Playback (DMA reads) is unaffected: the caches are write-through and the write buffer
-drains before any read. Our recording delivers silence anyway. `sim/sb16/sb_cpu.S` uses INVD
-before checking the recorded bytes. A fix: invalidate the dcache line on each DMA write (snoop
-input).
+Neither the L1 data cache nor the instruction cache watched DMA writes (a real 486 drops the lines), so after a DMA transfer into
+memory the CPU could read the old bytes from its cache. It did not show while the only DMA writer was Sound Blaster recording
+(which delivers silence); the floppy controller's reads (docs/FLOPPY.md, option B) failed on it in fdtest.S, check F.
+
+Now `pc_soc.v` shows each DMA write to `c3_mem.v` (`snp_*`) once the memory side has taken it: the dcache clears the line's set,
+the icache invalidates the line, and no memory access starts before the dcache is done. The next DMA write waits for that.
+Core 2 is unchanged (no snooping). `C3_SNP_STRESS` (simulation only) drops lines at random during the lockstep regression.
 
 ## DOS games started from Windows: the picture never switches (FIXED: mini-VDD, board-tested 18 Nov 2026 on G3L)
 

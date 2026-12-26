@@ -125,3 +125,45 @@ always @(posedge rd_clk) begin
 end
 
 endmodule
+
+// One-clock FIFO with async_fifo's ports that ddr3_bridge uses (DDR1CLK: the CPU runs on the DDR3 controller's clock):
+// first word falls through, LUT RAM; a word pushed in one clock can be popped in the next (async_fifo: 3 clocks later).
+// One reset for both sides; full is up during it, so nothing is pushed and lost. full may fall one clock late.
+module sync_fifo #(
+    parameter WIDTH = 32,
+    parameter ABITS = 3                         // depth = 2**ABITS
+)(
+    input                   clk,
+    input                   rst,                // active high, synchronous
+    input                   wr_en,
+    input       [WIDTH-1:0] wr_data,
+    output reg              full,
+    input                   rd_en,
+    output      [WIDTH-1:0] rd_data,
+    output reg              empty
+);
+localparam [ABITS:0] DEPTH = 1 << ABITS;
+(* ram_style = "distributed" *) reg [WIDTH-1:0] mem [0:(1 << ABITS) - 1];
+reg  [ABITS:0] w, r, r1;                        // r1 = r + 1
+wire           we = wr_en && !full;
+wire           re = rd_en && !empty;
+wire [ABITS:0] n  = w - r;                      // (wr_en / rd_en come late: they only pick between compares of registers)
+assign rd_data = mem[r[ABITS-1:0]];
+always @(posedge clk) if (we) mem[w[ABITS-1:0]] <= wr_data;
+always @(posedge clk) begin
+    if (rst) begin
+        w <= 0; r <= 0; r1 <= 1; full <= 1'b1; empty <= 1'b1;
+    end else begin
+        if (we) w <= w + 1'b1;
+        if (re) begin r <= r1; r1 <= r1 + 1'b1; end
+        empty <= !we && (re ? w == r1 : w == r);
+        full  <= we ? n >= DEPTH - 1'b1 : n == DEPTH;
+    end
+end
+// synthesis translate_off
+always @(posedge clk) if (!rst) begin
+    if (wr_en === 1'b1 && full && WIDTH == 128) $display("[sync_fifo] ERROR %m %0t: response FIFO overflow", $time);
+    if (n > DEPTH) $display("[sync_fifo] ERROR %m %0t: %0d entries", $time, n);
+end
+// synthesis translate_on
+endmodule

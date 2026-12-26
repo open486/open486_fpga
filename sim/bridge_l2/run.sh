@@ -5,7 +5,7 @@ cd "$(dirname "$0")" || exit 1
 O=${1:-build}; mkdir -p "$O"; R=../../hw/rtl/port
 DEPS=$R/async_fifo.v
 run() {  # name, bridge file
-    iverilog -g2012 -o $O/$1.vvp tb_bridge_l2.v "$2" $DEPS || { echo "$1: BUILD FAILED"; return; }
+    iverilog -g2012 ${DEF:+-D$DEF} -o $O/$1.vvp tb_bridge_l2.v "$2" $DEPS || { echo "$1: BUILD FAILED"; return; }
     echo "$1: $(timeout 600 vvp -n $O/$1.vvp | grep -E 'reads|tb_bridge_l2' | tr '\n' ' ')"
 }
 run base $R/ddr3_bridge.v

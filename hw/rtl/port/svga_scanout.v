@@ -234,7 +234,12 @@ end
 
 // hardware cursor image (written from clk, read from clk_px: LUT RAM, asynchronous reads)
 (* ram_style = "distributed" *) reg [31:0] cur_ram [0:95];
-always @(posedge clk) if (cur_we) cur_ram[cur_wa] <= cur_wd;
+// (sys100 P11) written a clock later, from registers (the bus's grant was the write enable)
+reg         cw_we;
+reg  [6:0]  cw_a;
+reg  [31:0] cw_d;
+always @(posedge clk) begin cw_we <= cur_we; cw_a <= cur_wa; cw_d <= cur_wd; end
+always @(posedge clk) if (cw_we) cur_ram[cw_a] <= cw_d;
 wire signed [12:0] cdx = $signed({ 2'b00, hc }) - cur_x;
 wire signed [12:0] cdy = $signed({ 2'b00, vc }) - cur_y;
 wire        c_in = cur_en && cdx >= 0 && cdx < 32 && cdy >= 0 && cdy < 32;

@@ -89,6 +89,78 @@ assign any      = anyst;
 assign touch    = big ? anyst : (c0o || c1o || wo || qany);
 endmodule
 
+// (seglim) segment limit and type check of data accesses: #SS(0) for SS, else #GP(0) (c3_commit raises it with E's micro-op).
+// Three steps, a register between each: A2 the offset again (linear address - segment base, both already there), M the
+// compare, E only passes the verdict to W. Limits and rights come from registers one cycle behind the segment registers (a
+// segment load holds or restarts the front end, so no later access is as far as A2 then).
+//   expand-up:   the last byte's offset > limit; expand-down: the first byte's offset <= limit, or the last one's > the top
+//                (FFFFFFFFh with B set, else FFFFh); an offset that wraps past FFFFFFFFh. Limit FFFFFFFFh: never (a 486 leaves
+//                the wrap at 4 GB open; core 3 has always let it wrap)
+//   type (protected mode, not V86): a null / absent segment; a write to code or read-only data; a read of execute-only code
+module c3_seglim(
+    input               clk,
+    input       [383:0] descs,
+    input               pe, vm,
+    input               a2_go, a2_v,
+    input       [`UW-1:0] a2_u,
+    input       [31:0]  a2_lin,
+    input               m_go,
+    output reg          e_lim, e_lss
+);
+reg  [31:0] lm [0:5];                       // the limit in bytes
+reg  [5:0]  dn, bg, nr, nw;                 // expand-down, B, not readable, not writable
+genvar g;
+generate for(g = 0; g < 6; g = g + 1) begin : sgr
+    wire [63:0] d = descs[g*64 +: 64];
+    wire        p = pe && ~vm;
+    always @(posedge clk) begin
+        // (real mode: the cached limit stays, as on a 486; a segment that was null in protected mode counts as 64 KB; one that
+        // was expand-down is not checked - a real-mode load makes it expand-up, and the descriptor here does not show that)
+        lm[g] <= (~p && d[47] && ~d[43] && d[42]) ? 32'hFFFFFFFF : (~p && ~d[47]) ? 32'h0000FFFF : d[55] ? { d[51:48], d[15:0], 12'hFFF } : { 12'd0, d[51:48], d[15:0] };
+        dn[g] <= p && ~d[43] && d[42]; bg[g] <= d[54];
+        nr[g] <= p && (~d[47] || (d[43] && ~d[41]));
+        nw[g] <= p && (~d[47] || d[43] || ~d[41]);
+    end
+end endgenerate
+wire [2:0]  sg   = a2_u[`U_SEG];
+wire        st   = a2_u[`U_MEM] == `M_ST || a2_u[`U_MEM] == `M_RMW;
+wire        ld   = a2_u[`U_MEM] == `M_LD || a2_u[`U_MEM] == `M_RMW;
+wire [3:0]  ln4  = a2_u[`U_MLEN] - 4'd1;
+wire [2:0]  ln   = ln4[2:0];                // bytes - 1
+wire        a_dn = dn[sg];
+// expand-up needs the last byte's offset, expand-down the first one's
+wire [31:0] a_of;
+c3_add3 ofa(.a(a2_lin), .b(~a2_u[`U_SB]), .d(a_dn ? 32'd1 : { 28'd0, { 1'b0, ln } + 4'd1 }), .s(a_of));
+reg         m_ck, m_dn, m_bg, m_ty, m_ss;
+reg  [2:0]  m_ln;
+reg  [31:0] m_of, m_lm;
+always @(posedge clk) if(a2_go) begin
+    m_ck <= a2_u[`U_SCK] && (st || ld); m_ss <= sg == 3'd2;
+    m_ty <= (st && nw[sg]) || (ld && nr[sg]);
+    m_dn <= a_dn; m_bg <= bg[sg]; m_lm <= lm[sg]; m_of <= a_of; m_ln <= ln;
+end
+wire        gt   = m_of > m_lm;
+wire        hi1  = &m_of[31:16];
+wire        uwr  = m_of[31:3] == 29'd0 && m_of[2:0] < m_ln;                         // the last byte wrapped, not the first
+wire        dov  = (&m_of[15:3]) && ({ 1'b0, m_of[2:0] } + { 1'b0, m_ln } > 4'd7);  // the last byte is past xxxxFFFFh
+wire        bad  = m_dn ? (~gt || (m_bg ? hi1 && dov : (|m_of[31:16]) || dov)) : (gt || (uwr && ~&m_lm));
+always @(posedge clk) if(m_go) begin e_lim <= m_ck && (m_ty || bad); e_lss <= m_ss; end
+// synthesis translate_off
+always @(posedge clk) if(a2_go && a2_u[`U_SCK] && (st || ld)) begin : chk
+    reg [63:0] d;
+    d = descs[{ sg, 6'd0 } +: 64];
+    if(sg > 3'd5 || a2_u[`U_SB] != { d[63:56], d[39:16] })
+        $display("[c3] ERROR %0t segment tag %0d: base %h, the access used %h", $time, sg, { d[63:56], d[39:16] }, a2_u[`U_SB]);
+end
+integer n_ck = 0;
+always @(posedge clk) if(m_go && m_ck) n_ck = n_ck + 1;
+final if($test$plusargs("seglim")) $display("[c3 lim] %0d accesses checked", n_ck);
+always @(posedge clk) if(m_go && m_ck && (m_ty || bad) && $test$plusargs("seglim"))
+    $display("[c3 lim] %0t %s of %h limit %h dn %b ty %b len %0d", $time, m_ss ? "SS" : "GP", m_of, m_lm, m_dn, m_ty, m_ln + 1);
+// synthesis translate_on
+wire _unused = &{ 1'b0, a2_v, a2_u, 1'b0 };
+endmodule
+
 module c3_dmem(
 `ifdef DEBUG_SNAP
     output reg  [31:0]  dg_sq,              // (snapshot) the store queue and M
@@ -104,6 +176,9 @@ module c3_dmem(
     // stage control
     input               hold_a2, hold_m,
     input               hold_e, e_vv,       // (cyc) E's hold and valid: M's port request
+`ifdef PROFILE_WHY
+    output              why_cf,             // (PROFILE_WHY: c3_why)
+`endif
     output              own_a2, own_m,
     output reg          a2_v, m_v,
     output      [`SW-1:0] s_a2, s_m,        // forwarding sources (c3_agu)
@@ -138,6 +213,10 @@ module c3_dmem(
     output reg  [1:0]   me_fsh,             // (cyc) ... the load's offset in the store's data (bytes)
     output reg          me_ff,              // (cyc) ... and W's result is the store's data: E uses it at once (no hold)            // the load's answer: translation not good (W walks, restarts it)
     output      [63:0]  me_data,
+    // (seglim) the segments; the verdict for E's micro-op (registers)
+    input       [383:0] descs,
+    input               pe, vm,
+    output              e_lim, e_lss,
     // the store queue
     output reg  [2:0]   sq_n,
     // memory pipe
@@ -253,9 +332,19 @@ reg         la_ok;                      // the pipe's look-ahead verdict (regist
 // a waiting M would keep the port from the queue for ever. m_yld (a cycle M wanted the port and did not issue) gives
 // the queue's head the port for the next cycle: the queue drains (every other cycle) while M waits.
 reg         m_yld;
-wire        q_rdy = sq_n != 3'd0 && ~q_pnd[0] && ~q_dead[0];
+// (sys100 P2) a register of its own, set with sq_n / q_pnd / q_dead (it was the start of the port's select, -0.45)
+(* keep = "true" *) reg q_rdy;
+// synthesis translate_off
+always @(posedge clk) if(rst_n && q_rdy !== (sq_n != 3'd0 && ~q_pnd[0] && ~q_dead[0])) $display("[c3] ERROR %0t q_rdy", $time);
+// synthesis translate_on
 wire        m_yq  = m_yld && q_rdy;
-wire        sel_m = m_ldu && m_ri && ~m_cf && ~m_pend && ~m_yq;
+// (sys100 Q4) "M holds a load to issue again" as a register of its own (it was four registers and three levels in front of the
+// TLB's read address, -0.26 at 100 MHz)
+(* keep = "true" *) reg m_rr;
+wire        sel_m = m_rr && ~m_yq;
+// synthesis translate_off
+always @(posedge clk) if(rst_n && m_rr !== (m_ldu && m_ri && ~m_cf && ~m_pend)) $display("[c3] ERROR %0t m_rr %b", $time, m_rr);
+// synthesis translate_on
 // (step 4) a load right behind a store to the same address and size (the store in M while the load is in A2): no wait -
 // the store is in W when the load is in E, and E takes its data from W's store data register (one cycle there)
 // (merge step 4 + 5) not from an x87 store piece: its data comes from the FPU later (pending in the store queue);
@@ -282,6 +371,9 @@ wire        a2_iss = sel_a && a2_ld && ~a2_nx && ~(m_v && hold_m) && ~flush;
 wire        m_iss  = sel_m && ~(e_vv && hold_e) && ~flush;
 wire        sq_pop = (sel_d && mp_acc) || q_dpop;
 assign own_a2   = a2_ld && ~a2_nx && ~(sel_a && mp_acc);                 // (vga: ~a2_nx)
+`ifdef PROFILE_WHY
+assign why_cf   = m_cf;
+`endif
 assign own_m    = m_ldu && (m_cf || (m_ri && (m_pend || ~mp_acc || m_yq)));
 assign mp_req   = sel_d || a2_iss || m_iss;
 assign mp_wr    = sel_d;
@@ -299,7 +391,7 @@ assign mp_rmw   = sel_m ? m_u[`U_MEM] == `M_RMW : a2_u[`U_MEM] == `M_RMW;
 assign mp_sys   = sel_m ? m_u[`U_SYS] : a2_u[`U_SYS];
 // (90 MHz) M's select without m_yq (registers only; with m_yq the queue's store has the port): sq_n stays out of
 // the TLB read address (sq_n -> q_rdy -> sel_m -> mp_addr -> TLB LUT RAM -> compare -> t_ok)
-wire        sel_m0  = m_ldu && m_ri && ~m_cf && ~m_pend;
+wire        sel_m0  = m_rr;
 assign mp_tla   = sel_m0 ? m_lin : a2_lin;
 `ifdef CPU586
 assign mp_trmw  = sel_m0 ? (m_u[`U_MEM] == `M_RMW || (m_u[`U_MEM] == `M_LD && m_u[`U_SDB])) :
@@ -338,10 +430,13 @@ c3_sqchk chk_m(
 wire        a2_go  = a2_v && ~hold_a2 && ~flush;
 assign      m_go   = m_v && ~hold_m && ~flush;
 wire        m_take = mp_ld_done && m_v && m_pend && ~e_wait;
+c3_seglim seglim(.clk(clk), .descs(descs), .pe(pe), .vm(vm), .a2_go(a2_go), .a2_v(a2_v), .a2_u(a2_u), .a2_lin(a2_lin), .m_go(m_go), .e_lim(e_lim), .e_lss(e_lss));
 assign me_pend = sel_m ? 1'b1 : (m_pend && ~m_take);
 assign me_use  = sel_m ? 1'b1 : m_use;
 assign me_have = ~sel_m && (m_have || (m_take && m_use));
-assign me_data = (m_take && m_use) ? mp_ld_data : m_data;
+// (sys100 P1) the pipe's data is taken in every cycle a load waits for it, not only in the one it comes in (the cache's tag
+// compare -> ld_done was the select / enable of 64 bits in M and E, -0.45 at 100 MHz): until then nobody reads it
+assign me_data = (m_pend && m_use) ? mp_ld_data : m_data;
 assign me_slow = m_take ? mp_ld_slow : m_slow;
 assign me_va   = m_wa[32] ? m_wa[31:0] : m_va;
 assign me_vb   = m_wb[32] ? m_wb[31:0] : m_vb;
@@ -368,6 +463,10 @@ always @(posedge clk or negedge rst_n) begin
         end
     end
 end
+always @(posedge clk or negedge rst_n)
+    if(!rst_n) m_rr <= 1'b0;
+    else if(flush || a2_go || m_go) m_rr <= 1'b0;       // (a load that comes into M with m_ri has m_cf as well)
+    else m_rr <= m_ldu && m_ri && ~(m_pend && ~m_take) && (m_cf ? ~(m_rcf || (m_ucl && io_ew)) && ~m_rfw : 1'b1);
 always @(posedge clk) begin
     if(a1_go) begin
         a2_u <= a1_u; a2_lin <= a1_lin; a2_res <= a1_res; a2_rok <= a1_rok; a2_spv <= a1_spv; a2_va <= a1_va; a2_vb <= a1_vb;
@@ -385,8 +484,10 @@ always @(posedge clk) begin
     end
     else begin
         m_va <= me_va; m_vb <= me_vb;
-        if(m_take && m_use) m_data <= mp_ld_data;
-        if(m_v && m_cf && m_rfw) m_data <= { 32'd0, m_rfd };
+        if(m_pend && m_use) m_data <= mp_ld_data;
+        // (sys100 T2) in every clock M waits for an older store, not only when it can be forwarded: m_have says when it is good
+        // (the address compares were 64 bits' enable / reset, -0.31 at 100 MHz)
+        if(m_v && m_cf) m_data <= { 32'd0, m_rfd };
     end
 end
 
@@ -408,7 +509,7 @@ always @(posedge clk) begin
     end
 end
 always @(posedge clk or negedge rst_n) begin
-    if(!rst_n) begin q_pnd <= 4'd0; q_dead <= 4'd0; end
+    if(!rst_n) begin q_pnd <= 4'd0; q_dead <= 4'd0; q_rdy <= 1'b0; end
     else begin : qpd
         reg [3:0] p, d;
         p = q_pnd; d = q_dead;
@@ -416,6 +517,7 @@ always @(posedge clk or negedge rst_n) begin
         if(sq_pop) begin p = { 1'b0, p[3:1] }; d = { 1'b0, d[3:1] }; end
         if(sq_push) begin p[q_at[1:0]] = ~w_sdok; d[q_at[1:0]] = 1'b0; end
         q_pnd <= p; q_dead <= d;
+        q_rdy <= (sq_push || sq_n > 3'd1 || (sq_n == 3'd1 && ~sq_pop)) && ~p[0] && ~d[0];
     end
 end
 always @(posedge clk or negedge rst_n) begin

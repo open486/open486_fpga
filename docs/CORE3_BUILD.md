@@ -518,7 +518,8 @@ Still over 12 (exec, 13 levels, 15 end points):
 ### Deviations and known gaps
 
 - Data-segment limit and type checks on ordinary accesses are not built (QEMU does not check them, core 2 neither).
-- SMC through an alias only holds the fetch (`smc_hold`); bytes already in the prefetch ring are not refetched.
+  **This hangs Windows 95 with MDM running** (23 Dec 2026, KNOWN_ISSUES.md): to be built.
+- SMC through an alias: bytes already in the prefetch ring were not refetched; FIXED 23 Dec 2026 (`st_smc`, KNOWN_ISSUES.md).
 - Task switches: 32-bit TSS only; the fault codes of the new task's segment checks are approximate (#GP / #NP where
   a 486 raises #TS); the CS checks are minimal; the task gate's DPL is not checked.
 - No NMI, no debug breakpoints (DR0-3), no #AC (as core 2). x87 not built.
@@ -959,7 +960,7 @@ nothing inside the core changed for it:
 - Other CPU outputs into clk_sys: `shutdown` (triple fault -> board reset), `fpu_irq13`, `dbg_if` through 2-flop
   synchronizers; the diagnostics (`dbg_linear_ip`, regs, CS, SS base, CR3, PG, user) sampled on clk_sys
   (quasi-static, may be torn - debug monitor / snapshot only). `dbg_extra` (zero in core 3) is wired directly.
-- **DMA coherence:** as core 2 - none. The dcache is write-through and not snooped; DMA writes into cached lines
+- **DMA coherence:** (changed 26 Dec 2026: DMA writes now invalidate the dcache set and the icache line, KNOWN_ISSUES.md.) Then: as core 2 - none. The dcache is write-through and not snooped; DMA writes into cached lines
   stay stale until replaced (docs/CPU_DIFFERENCES.md P3). The crossing changes nothing there (ISA DMA, the blitter
   and the CPU still meet at avm_dma_arb in clk_sys).
 - Size (C3n1 post-route): c3_cross 665 LUTs (98 as LUT RAM), 424 flip-flops.
@@ -2096,7 +2097,8 @@ Check: the preprocessed pc_soc.v, arty_pc_top.v and both tb_pc_soc.v are identic
 | 85 MHz | `SYS85` |
 | 90 MHz (the board's flash since 11 Dec 2026) | `SYS90` |
 | 95 MHz (trial, the 100 MHz fallback: VCO 950 MHz = x19 / 2, / 10) | `SYS95` |
-| 100 MHz (trial: VCO 1000 MHz = x10, / 10; the SD clock is then 25.0 MHz) | `SYS100` |
+| 100 MHz (the SD clock is then 25.0 MHz; settings that met timing: "100 MHz: build settings that met timing" below) | `SYS100` |
+| 100 MHz, the CPU on the DDR3 controller's clock | `SYS100 DDR1CLK` |
 
 ## CPU586: the Pentium personality, a build define (#65, 11 Dec 2026)
 
@@ -2181,3 +2183,73 @@ builds (another placer directive) miss, so SYS95 is not yet repeatable. What is 
 fcs / fop / fip / fdp: the s_go cone; the spec's F2 / F3 groups have 0 failing end points at 95), the dcache way tag
 -> e_data / m_data (C3), cpu/mem t_pg / fp (C4), gslice -> gslice / dslice and darb -> blt in the worse placements.
 Path tables: core3-work/runs/sys100/<build>/.
+
+## 100 MHz: build settings that met timing (branch sys100r, 24-26 Dec 2026)
+
+**Use these for a 100 MHz build with the Sound Blaster and the network card** (build ck_M100B4; Vivado 2025.2, xc7a100t-1):
+
+```
+make -C sim/pc_soc image ROM=bios          # build/rom.hex, build/cfg.hex (needs the BIOSes: make -C bios/sys, bios/vga)
+mkdir -p build/pc && cd build/pc
+BUILD=release PLACE_DIRECTIVE=ExtraTimingOpt PLACE_OVER=0.15 \
+DEFINES="SYS100 DDR1CLK CORE3 FPU3N UART_KBD EXTBOARD AUDIO_I2S I2S_XSMT DBGMON_LITE" \
+vivado -mode batch -source ../../hw/scripts/build_pc.tcl
+```
+
+The bitstream (arty_pc.bit) is only written when timing is met. ck_M100B4 ran with `set_param general.maxThreads 8` (in a
+two-line script that then sources build_pc.tcl) and took 18 minutes on the build PC.
+
+- `DDR1CLK`: the CPU, the devices and the DDR3 controller on one clock (LiteDRAM's PLL), without the asynchronous FIFOs
+  between them: a DDR3 read is ~6 clocks shorter. Needs `SYS100`. Leave it out for the two-clock version.
+- `PLACE_OVER` (ns): extra setup uncertainty on the CPU clock during placement only; it is taken off before routing.
+- `EXTBOARD AUDIO_I2S I2S_XSMT` are this board's add-ons (the extension board, an I2S DAC with a mute pin): leave them out
+  without that hardware. `NO_SB16` / `NO_NE2000` leave the cards out. `CD_AUDIO` adds CD audio (needs the
+  Sound Blaster): ck_M100C3 below, repaired after the routing.
+
+All builds of these sources (release, ExtraTimingOpt, the DEFINES above but for the column "options"):
+
+| build | options | PLACE_OVER | WNS | failing | WHS | timing |
+|---|---|---|---|---|---|---|
+| ck_M100V | no DDR1CLK, NO_SB16 NO_NE2000 | 0.1 | -0.043 | 24 | +0.022 | missed |
+| ck_M100U | no DDR1CLK, NO_SB16 NO_NE2000 | 0.2 | -0.005, repaired +0.001 | 0 | +0.020 | **met** after the repair |
+| ck_M100A2 | no DDR1CLK, both cards | 0.2 | -0.263 | 106 | +0.032 | missed |
+| **ck_M100A3** | no DDR1CLK, both cards | **0.1** | **+0.008** | 0 | +0.051 | **met** |
+| ck_M100B3 | DDR1CLK, both cards | 0.05 | -0.266 | 57 | +0.013 | missed |
+| ck_M100B1 | DDR1CLK, both cards | 0.1 | -0.099 | 77 | +0.051 | missed |
+| **ck_M100B4** | DDR1CLK, both cards | **0.15** | **+0.015** | 0 | +0.038 | **met** |
+| ck_M100B2 | DDR1CLK, both cards | 0.2 | -0.196 | 172 | +0.019 | missed |
+
+| **ck_M100C3** | DDR1CLK CD_AUDIO, both cards | **0.15** | -0.114 (93), repaired **+0.028** | 0 | +0.007 | **met** after the repair |
+| ck_M100C4 | DDR1CLK CD_AUDIO, both cards | 0.1 | -0.098 (100), repaired -0.074 | 71 | +0.044 | missed |
+| ck_M100C5 | DDR1CLK CD_AUDIO, both cards | 0.2 | -0.020 | 6 | +0.033 | missed |
+| ck_M100F1 / F2 | DDR1CLK CD_AUDIO FLOPPY, both cards | 0.15 / 0.1 | -0.325 / -0.419 | 430 / 276 | | missed |
+| ck_M100G1 / G2 | same, 3,385 LUTs less (docs/LUT_AUDIT.md) | 0.15 / 0.1 | -0.301 / -0.392 | 338 / 431 | | missed |
+| **ck_M100H1** | DDR1CLK CD_AUDIO FLOPPY, both cards | **0.15** | -0.002 (2), repaired **+0.005** | 0 | +0.009 | **met** after the repair |
+| ck_M100K4 | DDR1CLK CD_AUDIO FLOPPY FDC, both cards | 0.10 | +0.007 | 0 | +0.018 | met, no repair (53,412 LUTs) |
+| **ck_M100L2** | as K4 + the card reader fix (docs/FLOPPY.md) | **0.05** | -0.081 (51), repaired **+0.007** | 0 | +0.035 | **met** after the repair; BIOS 0.2.5 |
+| ck_M100H2 | same | 0.2 | -0.039 | 26 | +0.017 | missed; the last-path repair made it worse |
+
+(C3-C5: B4's sources + the CD drive's slow paths shortened in ide_sd.v, "sys100 C1"; before that, with CD_AUDIO, ck_M100C1
+missed with 830 failing paths. ck_M100C3: 54,776 LUTs, 15,611 slices (98.5 %), 131 block RAMs.)
+
+(H: G's sources + the CD's track lookup, range check and audio turn end, the disc menu's table tests and the OPL3 sum a clock
+later, "sys100 G" in the sources. ck_M100H1: 51,785 LUTs, 15,331 slices (96.7 %), 132.5 block RAMs, 49 DSPs; needs BIOS v0.2.4
+for the floppy. LUTs alone (G) did not bring the timing, the shorter paths did. ck_M100C3 has two CD bugs these sources fix:
+CD audio beside the disk, images of 1 GiB and more.)
+
+(U / V: round 7 sources; A2 / A3: round 8, a few critical paths shorter; B1-B4: A3's + DDR1CLK and the L2 double-read fix.)
+
+**A setting does not carry over to other sources.** The FPGA is ~97 % full (ck_M100B4: 53,149 LUTs, 15,427 of 15,850
+slices, 125.5 of 135 block RAMs) and there is no margin, so the result depends on the placement: 0.1 met without DDR1CLK and
+missed with it. After any change to the sources, defines or Vivado version, build with PLACE_OVER 0.1, 0.15, 0.2 and 0.05 and
+take one that meets. A miss of a few ps can be repaired after the routing (ck_M100U): open post_route.dcp, run
+`phys_opt_design -directive AggressiveExplore` (then AlternateReplication, AggressiveFanoutOpt), check setup, hold and
+report_route_status, and write the bitstream from that: hw/scripts/repair_timing.tcl (writes loop_best.dcp). It took
+ck_M100C3 from -0.114 to one path at -0.001; hw/scripts/repair_last_path.tcl then rerouted that path's wires alone for the
+shortest delay (loop3_met.dcp, +0.028). It did little for ck_M100C4 (-0.098) and B2 (-0.196). If all four miss,
+shorten the worst paths instead of trying more settings.
+
+Checked for ck_M100B4: 0 failing setup / hold paths, all nets routed, no unconstrained internal paths, the two FIFOs of the
+DDR3 bridge timed at the full 10 ns; lockstep regression 186 of 188 (the known two: ms_lss_tf, c2_orph_irq) with LiteDRAM's
+controller and with C3_JITTER C3_BTB_STRESS; x87 interrupt test; bridge data and reset tests. On the board since 26 Dec 2026:
+Windows 95, the network and the benchmarks run (docs/PERFORMANCE.md). Simulations with `DDR1CLK` need one clock for clk and ui_clk (the tb_pc_soc benches do it).

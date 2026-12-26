@@ -1,78 +1,108 @@
-# Floppy drive from images on the SD card - plan (11 Dec 2026, not built)
+# Floppy drive A: from images on the SD card
 
-Task #64. Floppy disk images (`.img`, `.ima`) on the SD card, used as drive A:, swapped from the
-Ctrl+Alt+Scroll Lock menu like the CD-ROM's discs. Companion to the CD-ROM drive ([CDROM_SETUP.md](CDROM_SETUP.md),
-`core3-work/runs/cdrom_spec.md`), and built the same way: images walked at POST, read through extent lists, so they
-may be fragmented.
+Task #64. Option A, a floppy drive the BIOS serves (INT 13h), built 26 Dec 2026 behind the bitstream define `FLOPPY`.
+Option B, a real floppy controller at 3F0h-3F7h (`FDC`), is described at the end.
 
-## Decisions so far
+## Using it
 
-- **Option A: a BIOS floppy drive**, no floppy controller. The BIOS serves drive A: through INT 13h from the image.
-  Option B (an 82077-compatible controller at 3F0h-3F7h, IRQ 6, DMA 2, ~1,500-2,500 LUTs) stays possible later if
-  software needs a real controller.
-- **No `.imz`** (compressed WinImage images): not supported at all.
-- **Three partitions on the card:** the PC's hard disk (C:), **FLOPPY** with the floppy images, **CDROMS** with the
-  CD images.
+- Copy floppy images, `*.img` or `*.ima`, into the root directory of the card's **CDROMS** partition, beside the discs
+  ([CDROM_SETUP.md](CDROM_SETUP.md)). Up to 32, sorted by name. (The plan of 11 Dec had a FLOPPY partition of its own: given up,
+  a card already set up for CDs needs no change.) Compressed `.imz` images are not supported.
+  `sudo tools/sdcard.py add /dev/sdX disk.img ...` copies them in; `show` lists them under Floppies.
+- An image is a drive's whole disk, its size says which: 160, 180, 320, 360, 720 KB, 1.2, 1.44, 1.68 (DMF, 21 sectors),
+  1.72 (82 cylinders of 21 sectors) or 2.88 MB. Another size, or a file in more than 8 pieces, is listed grey.
+- **Disks are writable**: what a program writes to A: is written into the image file. An image whose file has the
+  read-only attribute is write protected.
+- POST says `Floppy: 3 disks, Install 1 inserted`. Without images there is no drive A: at all.
+- **Ctrl+Alt+Scroll Lock** opens the disc menu, now with two lists, `CD-ROM` and `Floppy A:`: Left / Right (or Tab) change
+  over, the other keys as before. The disk can be changed at any time ("insert disk 2").
+- Setup: the row **Floppy A:** (No disk / an image) and the floppy in **Boot order** (all six orders; default Hard disk,
+  CD-ROM, Floppy). F11 lists it too. The disk is remembered like the CD's disc, through a power-off too.
 
-## What the user sees
+Without option B software that programs the floppy controller itself finds none: Windows 95 hangs when it opens A: (seen on the
+board), if it has a floppy controller in its Device Manager.
 
-- The card:
-  ```
-  [ MBR ][ C: Windows 98 / DOS ][ FLOPPY: FAT32 ][ CDROMS: FAT32 ]
-  ```
-  Both image partitions are found by their label (boot sector or root directory), may be type 0Bh/0Ch or hidden
-  1Bh/1Ch (recommended: hidden, so DOS and Windows don't give them empty drive letters), in either order. The BIOS
-  ends the hard disk where the first of them starts.
-- POST: a line like the CD-ROM's: `Floppy: 12 disks, Install disk 1 inserted`.
-- **Ctrl+Alt+Scroll Lock**: the menu gets two lists, **Floppy** and **CD-ROM**, switched with Left / Right (or Tab);
-  the same keys otherwise. Swapping a floppy is the main use: "insert disk 2" during an install.
-- Setup: a Floppy row (Off / No disk / each image), like the CD-ROM row. Boot order gets the floppy:
-  e.g. "Floppy, Hard disk, CD-ROM" (default: Hard disk first, as now). F11 lists it too.
-- The choice is remembered across power-up like the CD (a settings-flash record).
+## Hardware (`FLOPPY`)
 
-## The drive (BIOS, INT 13h drive 00h)
+`ide_sd.v` (its header has the port): the disc table's second half (32 slots of 32 dwords, second port for the menu),
+which image is in the drive, "changed", and one 512-byte sector buffer with "read / write card block n". A block is one turn of
+the state machine that shares the card for CD audio: the open disk or CD stream is parked, closed, the block moved, the
+stream opened again where it was; the audio's turns come first. The buffer, the block commands and "clear changed" work with the port
+locked; inserting is only for POST and the menu. `cd_menu.v`: the second list. `flash_nv.v`: the menu's record of a floppy is
+type 4. Status bit 25 of 8898h tells the BIOS; a BIOS with floppy support works on bitstreams without it, and the other way round.
 
-- Functions: 00h reset, 01h status, 02h read, 03h write, 04h verify, 05h format (fails: write-protected / not
-  supported), 08h parameters, 15h drive type (change-line support), 16h change line, 17h/18h media type; INT 1Eh points
-  at a diskette parameter table matching the image. CMOS 10h and the equipment word report one drive.
-- **Geometry from the image size**: 160 / 180 / 320 / 360 KB (5.25"), 720 KB, 1.2 MB, 1.44 MB, 1.68 MB (DMF, 21
-  sectors) / 1.72 MB, 2.88 MB; anything else: from the image's boot sector (BPB), or refused.
-- **Disk change**: after a swap from the menu, INT 13h reports the change line (16h: 06h "changed") once and the
-  next read returns 06h, as a real drive does, so DOS re-reads the FAT. No disk: 80h "not ready".
-- **Writes**: in place (an image never changes size, so the FAT of the FLOPPY partition is never touched). An image
-  whose file has the FAT read-only attribute is write-protected (03h). (Open: writable by default - recommended - or
-  read-only.)
-- **Booting from a floppy image**: the boot sector at 0000:7C00, DL = 00h, like any floppy.
-- Windows 95 / 98 use drive A: through **MS-DOS compatibility mode** (real-mode INT 13h): it works, more slowly, and
-  Device Manager may show a compatibility-mode note. Software that programs the floppy controller directly (some
-  copy protection, disk utilities) doesn't work - that needs option B.
+A slot (dwords): 0-15 the name; 16 { bit 26 write protected, 25 name cut at 64 characters, 24 cannot be used, bits 3-0 extents };
+17 512-byte blocks; 18 { sectors, heads, cylinders (16 bits) }; 19-22 the extents' first image blocks (8 x 16 bits); 23-30 their
+first card blocks; 31 why it cannot be used (1 too fragmented, 2 its chain is bad, 4 its size).
 
-## Hardware
+### Two bugs of the CD audio found with it (fixed 26 Dec 2026, in every build with CD_AUDIO before: ck_M100C3 too)
 
-Small: the BIOS reads and writes 512-byte blocks of the current image through a few registers in ide_sd (image
-block -> card block through the same extent map as the discs, then the existing SD read / write path). It must work
-after boot (INT 13h runs at any time), so these registers are not behind the POST lock - only the tables are.
-Estimate: 200-400 LUTs, no new block RAM if the floppy table shares the disc table RAM (or one RAMB18).
-Plus the menu's second list in cd_menu.v.
+A disk command that arrived while the audio had the card:
 
-## BIOS
+- a **read** could take the old read-ahead's stream, which the turn's end opened again, for its own: another place's sectors were
+  handed over, without an error;
+- a **write** could see no stream open, and then wait for ever behind the one that was opened again.
 
-- POST: the FAT walk of FLOPPY (the CD walk's code, for a second partition): `*.IMG` and `*.IMA`, long names, sorted,
-  extents into the drive. `FD_DISKS` (default 32) like `CD_DISCS`.
-- INT 13h drive 00h as above; the CD boot's floppy emulation (already there) becomes one user of the same code, with
-  the CD as the source.
-- Setup row, boot order, F11 entry, the remembered image.
-- About 2-4 KB of BIOS (25 KB free).
+Only while CD audio plays (or a floppy block moves). `K_CARD` now waits for the turn's end and `K_ROPEN` closes a stream it finds;
+`tb_atapi` section 17c (short reads and writes at random moments while the audio plays) without the fixes
+fails with 2 of 10 random seeds (wrong data; a command that never ends), with them with none.
 
-## sdcard.py (CD-ROM step 4)
+## BIOS (0.2.4)
 
-Creates both partitions after the PC's partition (sizes given by the user), formats them FAT32 with the labels and
-hidden types, and copies images in.
+`floppy.S`: the images (listed by cd.S's directory and FAT walk), the table, INT 13h drive 00h, INT 19h's floppy, the
+choice. INT 13h: 00h, 01h, 02h, 03h, 04h, 05h (the disk's own format: the track is filled with the byte of INT 1Eh's table), 08h
+(a 1.44 MB drive; type 6 with a 2.88 MB disk; with a disk of 18 sectors or more its geometry), 15h (change line), 16h, 17h, 18h.
+Another disk: 16h says 06h until the next 02h-05h, which returns 06h once. No disk: 80h. Write protected: 03h. Past the disk: 04h.
+A drive booted by El Torito floppy emulation hides it until the emulation ends.
 
-## Tests (when built)
+CMOS 44h-45h: the CRC-16 of the chosen name's first 32 bytes, 4Dh bit 0: one is chosen (the flash: a type 4 record).
+CMOS 43h bits 4-2: the boot order (`boot_orders` in boot.S; 0 and 1 as before the floppy).
+E_FD_*: EBDA 60h-66h.
 
-- INT 13h against QEMU's floppy as a black-box reference (same image, same answers for 02h / 03h / 08h / 15h / 16h).
-- sysbios cards: each image size's geometry; a fragmented image read and written back byte for byte; the change
-  line after a menu swap; write-protect from the read-only attribute; booting from a floppy image; both partitions
-  in either order and the hard disk's end; no FLOPPY partition.
-- On the board: DOS `DIR A:` / `COPY` / `DISKCOPY`-free swapping during a multi-disk install, and Windows 98's A:.
+## Tests
+
+- `sim/ide_sd/tb_atapi.v` with `-DFLOPPY` (sections 18, 19): 200 card blocks read and written at random while the disk reads and
+  writes, the CD reads, CD audio plays; insert / eject / changed; a bad card block; the lock; the menu's change. `-DONLY18`: these
+  alone. (It runs in Verilator too: `disable` of a task from inside it becomes `return`.)
+- `sim/cd_menu/tb_cd_menu.v`, `sim/flash_nv/tb_flash_nv.v` with `-DFLOPPY`: the floppy list, the type 4 record.
+- `sim/sysbios`: `make fdtests QUICK=1 DEFINES="... FLOPPY UART_KBD"`: the whole PC with the BIOS (bios/sys/test/fdtest.S,
+  FD_CARDS in mkcddisk.py): every block of images of each kind (one in five pieces), errors, writes over the pieces' ends, format,
+  write protection, boot from it / F11 / Setup, the menu's change, a restart, a power-off.
+
+## Option B: a real controller (define `FDC`, needs `FLOPPY`)
+
+Written 26 Dec 2026; on the board since then (ck_M100K4 with BIOS 0.2.5): Windows 95 opens A: with its own driver. `hw/rtl/port/fdc.v`: an 82077AA as software sees it, at 3F0h-3F5h
+and 3F7h (3F6h stays the hard disk's), IRQ 6, DMA channel 2 (`dma8237.v`). One drive, A:, whose disk is the one the BIOS or the
+menu put in. It is for software that bypasses the BIOS, first of all Windows' own floppy driver, which waits for ever on a
+controller that is not there. The BIOS still uses option A's port for INT 13h.
+
+- Commands: SPECIFY, SENSE DRIVE STATUS, RECALIBRATE, SENSE INTERRUPT, SEEK, READ DATA / DELETED / TRACK, WRITE DATA / DELETED,
+  READ ID, FORMAT TRACK, VERIFY, VERSION (90h), DUMPREG, PERPENDICULAR, CONFIGURE (implied seek, polling off), LOCK; not SCAN and
+  RELATIVE SEEK (80h). DMA or programmed I/O. 512-byte sectors only.
+- The data rate must be the format's (2.88 MB 1 Mbit/s, 1.2 MB and up 500 kbit/s, else 250 or 300), else "no address mark": that is
+  how drivers find the format. No motor or rotation times; a seek takes 0.5 ms.
+- The slot's geometry and extents are read through the menu's table port once per disk; while the menu is open a command waits.
+- It shares one sector buffer with the BIOS's port: INT 13h and the controller must not be used at the same moment.
+
+The BIOS must leave IRQ 6 on in the interrupt controller (post.S, since 0.2.5). With 0.2.4 it was masked and Windows 95 hung on
+opening A:: a register read showed the controller's reset interrupt pending in the 8259 and masked, and no command after it.
+
+Tests: `sim/fdc/run.sh [+seed=N]` (with the real ide_sd, sd_host, dma8237 and the card model); fdtest.S's check F in the whole PC
+(IRQ 6 and DMA 2 against INT 13h), with `FDC` in DEFINES.
+
+## The card stopped sending at a floppy boot (fixed, 26 Dec 2026, ck_M100L2)
+
+DOS 6.22's Disk1.img did not boot on the board ("Non-System disk or disk error" after about a second) and copying its IO.SYS in Windows
+failed too, but it booted in simulation. Register reads: the card accepted the read of IO.SYS's first block (R1 good) and sent no
+data in 4 tries; later it answered no command at all, so writes to C: failed ("Disk Write Error"). BTN0 (CMD0) brought it back. The
+block itself reads in 0.4 ms in a Linux PC, and a second copy of the image elsewhere on the card failed the same way.
+
+What it was, as far as shown: after each floppy block ide_sd reopened the disk's read-ahead even when the ring was full, so the card
+got a CMD18, a stopped clock, and at the next floppy block a CMD12 with no block sent. The failing read is the one after the second of
+these. That these upset the card is inferred: the build with both changes below boots; they were not tried one at a time.
+
+- `ide_sd.v` (`rv_re`): a full read-ahead is reopened only when there is room. (The CD's read-ahead still can be: `au_kind` 1.)
+- `sd_host.v` (`recov`): before a block's last try the card is initialised again (CMD0 ...); `why`, `why_lba`, `why_r1` keep the last
+  failure for a register read over JTAG.
+- The card model has `+sd_wedge=N` (no data after the Nth stream closed without a block, until CMD0) and images past 2 GB. The empty
+  streams only show with a realistic delay (`+sd_nac=400`): the default card sends its block before the reader can park.

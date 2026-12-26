@@ -162,7 +162,8 @@ init_pic:
         mov     al, 0x01
         out     0x21, al
         out     0xA1, al
-        mov     al, 0xF8                # master: IRQ 0, 1, 2 (cascade)
+        mov     al, 0xB8                # master: IRQ 0, 1, 2 (cascade), 6 (floppy: left on, as PC BIOSes do; Windows'
+                                        # floppy driver waited for ever for it)
         out     0x21, al
         mov     al, 0x9F                # slave: IRQ 13 (x87), 14 (IDE)
         out     0xA1, al
@@ -418,10 +419,12 @@ summary:
         call    puts
         lea     si, msg_nl
         call    puts
-        jmp     cd_summary
+        call    cd_summary
+        jmp     fd_summary
 2:      lea     si, msg_nohd
         call    puts
-        jmp     cd_summary
+        call    cd_summary
+        jmp     fd_summary
 
 # just before INT 19h
 post_done:

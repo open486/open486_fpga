@@ -36,6 +36,9 @@ module c3_exec(
     input       [31:0]  w_sd,
     // stage control
     input               hold_e,
+`ifdef PROFILE_WHY
+    output              why_ld, why_sl,     // (PROFILE_WHY: c3_why) E waits for its load / the slow unit
+`endif
     output              own_e,
     output reg          e_v,
     output              e_go,               // E's micro-op moves to W this cycle
@@ -118,6 +121,10 @@ wire [1:0]  sz   = e_u[`U_SZ];
 wire        e_ld = e_u[`U_MEM] == `M_LD || e_u[`U_MEM] == `M_RMW;
 wire        rdy  = ~e_ld || (e_have && ~e_pend);
 wire [5:0]  e_fl = { e_ef[11], e_ef[7], e_ef[6], e_ef[4], e_ef[2], e_ef[0] };    // { OF, SF, ZF, AF, PF, CF }
+`ifdef PROFILE_WHY
+assign why_ld = ~rdy;
+assign why_sl = e_swt;
+`endif
 assign own_e  = e_v && (~rdy || e_fws || e_stl || e_swt);
 assign e_go   = e_v && ~hold_e && ~flush;
 assign e_wait = e_v && e_pend;
@@ -599,7 +606,7 @@ always @(posedge clk) begin
         k_ud <= n_cls == `C_UD; k_cr <= n_cls == `C_MOVCR; k_fj <= n_cls == `C_FARJ;
         e_slw  <= n_cls == `C_SLOW || n_cls == `C_MUL || n_cls == `C_DIV;
         e_fa   <= n_cls == `C_ALU && m_u[`U_FW];
-        e_pc   <= ~m_u[`U_MC] && (n_cls == `C_JCC || n_cls == `C_JMP || n_cls == `C_CALL || n_cls == `C_RET || n_cls == `C_LOOP);
+        e_pc   <= (~m_u[`U_MC] || n_cls == `C_CALL) && (n_cls == `C_JCC || n_cls == `C_JMP || n_cls == `C_CALL || n_cls == `C_RET || n_cls == `C_LOOP);
         e_eqn  <= ~m_u[`U_PJ] && m_u[`U_PTG] == m_u[`U_NXT];
         e_pnx  <= ~m_u[`U_PT] ? m_u[`U_NXT] : m_u[`U_PJ] ? m_u[`U_TGT] : m_u[`U_PTG];     // (cyc: PJ, D2's redirect)
         e_wsz  <= (n_cls == `C_MUL || n_cls == `C_DIV) ? m_u[`U_SSZ] : m_u[`U_SZ];
@@ -617,7 +624,7 @@ always @(posedge clk) begin
         e_ao  <= e_u[`U_RAH] ? { 24'd0, A[15:8] } : A;
         e_bo  <= bi ? imm : e_u[`U_RBH] ? { 24'd0, B[15:8] } : B;
         e_cnt <= e_u[`U_CCL] ? B[4:0] : imm[4:0];
-        if(mp_ld_done && e_v && e_pend && e_use) e_data <= mp_ld_data;
+        if(e_pend && e_use) e_data <= mp_ld_data;                  // (sys100 P1: every cycle until it comes)
         if(e_fws || e_ffw) e_data <= { 32'd0, w_sd >> { e_fsh, 3'b000 } };
         if(mp_ld_done && e_v && e_pend) e_slow <= mp_ld_slow;      // (step 3 paging)
     end

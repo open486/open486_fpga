@@ -60,8 +60,12 @@ always begin
     else                                 #19.861 clk_svga = ~clk_svga;
 end
 
+`ifdef DDR1CLK
+wire ui_clk = clk;                              // one clock for the CPU and the DDR3 controller (as the board)
+`else
 reg ui_clk = 1'b0;
 always #6.154 ui_clk = ~ui_clk;                 // 81.25 MHz (MIG ui_clk, 650 MT/s / 8)
+`endif
 reg ui_rst = 1'b1;
 initial begin
     repeat (10) @(posedge ui_clk);
@@ -140,6 +144,8 @@ pc_soc #(
     .BOOT_FLASH   (BOOT_FLASH)
 ) dut (
     .clk         (clk),
+    .clk_cpu     (clk),                         // (core 3: one clock, as SYS75 and up on the board)
+    .clk_fpu     (clk),
     .rst_n       (rst_n),
     .clk_vga     (clk_vga),
     .rst_vga_n   (rst_vga_n),

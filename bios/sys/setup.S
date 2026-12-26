@@ -2,7 +2,7 @@
 #
 # BIOS Setup (DEL during the POST hold, logo.S): an 80x25 text screen with the settings (the date and time
 # in one row, NumLock at boot, quick boot, the display position screen - pos.S, the hard disk's size, the CD-ROM disc -
-# cd.S, the boot order), a read-only panel about the computer and a help box for the selected row (up to 4 lines;
+# cd.S, the floppy disk - floppy.S, the boot order), a read-only panel about the computer and a help box for the selected row (up to 3 lines;
 # the ways out are the key line's F10 / Esc).
 #   Up / Down     row                  Left / Right  field of the date and time (a switch: change it)
 #   + / - PgUp / PgDn  change the value       0-9    type a date / time field
@@ -19,7 +19,7 @@
         .set SU_SEC,   E_TMP + 6        # seconds as the RTC has them (BCD)
         .set SU_FLAGS, E_TMP + 7        # the settings flags (CMOS 42h)
         .set SU_SEL,   E_TMP + 8        # row: 0 date and time, 1 NumLock, 2 quick boot, 3 display position, 4 hard disk
-                                        # size, 5 CD-ROM, 6 boot order
+                                        # size, 5 CD-ROM, 6 floppy, 7 boot order
         .set SU_FLD,   E_TMP + 9        # field of the date and time: 0 year .. 4 minute
         .set SU_EDIT,  E_TMP + 10       # 1: the clock was changed
         .set SU_TN,    E_TMP + 11       # digits typed into the field so far
@@ -28,11 +28,14 @@
         .set SU_TATTR, E_TMP + 16       # (su_item: the attributes of the row being drawn)
         .set SU_PCHG,  E_TMP + 18       # 1: a display position was changed (pos.S)
         .set SU_DISK,  E_TMP + 20       # CMOS 43h (bit 0: the hard disk's size from the bitstream, bit 1: the CD-ROM
-                                        # drive off, bit 2: the boot order CD-ROM first); (+19: pos.S)
+                                        # drive off, bits 4-2: the boot order); (+19: pos.S)
         .set SU_CDSEL, E_TMP + 21       # the CD-ROM row: 0 off, 1 no disc, 2.. disc 0..
         .set SU_CD0,   E_TMP + 22       # ... as it was
 
-        .set SU_ROWS,  7
+        .set SU_FDSEL, E_TMP + 23       # the floppy row: 0 no disk, 1.. image 0..
+        .set SU_FD0,   E_TMP + 24       # ... as it was
+
+        .set SU_ROWS,  8
         .set SU_ATTR,  0x17             # light grey on blue: labels
         .set SU_VAL,   0x1F             # white on blue: values
         .set SU_LINE,  0x13             # cyan on blue: the boxes
@@ -45,10 +48,10 @@
         .set SU_WIDTH, 72
         .set SU_LCOL,  SU_LEFT + 4      # labels, values
         .set SU_VCOL,  SU_LEFT + 24
-        .set SU_R0,    1                # the settings box: rows 1-9
-        .set SU_R1,    10               # the computer: rows 10-17
-        .set SU_R2,    18               # help: rows 18-23 (4 lines of text)
-        .set SU_HLINES, 4
+        .set SU_R0,    1                # the settings box: rows 1-10
+        .set SU_R1,    11               # the computer: rows 11-18
+        .set SU_R2,    19               # help: rows 19-23 (3 lines of text)
+        .set SU_HLINES, 3
         .set SU_HEND,  SU_LEFT + SU_WIDTH - 2   # help text: columns SU_LCOL .. SU_HEND - 1
 
 setup:
@@ -76,6 +79,10 @@ setup:
         add     al, 2                           # (none: FFh + 2 = 1, no disc)
 1:      mov     ds:[SU_CDSEL], al
         mov     ds:[SU_CD0], al
+        mov     al, ds:[E_FD_CUR]               # the floppy row (none: FFh + 1 = 0)
+        inc     al
+        mov     ds:[SU_FDSEL], al
+        mov     ds:[SU_FD0], al
         call    su_frame
 su_loop:
         call    su_items
@@ -252,10 +259,15 @@ su_save:
         jc      7f
 8:      mov     al, ds:[SU_CDSEL]               # a disc chosen (or none): a type 3 record
         cmp     al, ds:[SU_CD0]
-        je      5f
+        je      9f
         test    al, al
-        jz      5f
+        jz      9f
         call    nv_save_cd
+        jc      7f
+9:      mov     al, ds:[SU_FDSEL]               # a floppy disk chosen (or none): a type 4 record
+        cmp     al, ds:[SU_FD0]
+        je      5f
+        call    nv_save_fd
         jnc     5f
 7:
         lea     si, msg_su_failed               # the flash write failed: say so (the CMOS copy is there)
@@ -285,11 +297,50 @@ su_change:
         jne     4f
         xor     byte ptr ds:[SU_DISK], 0x01
 2:      ret
-4:      cmp     al, 6                           # boot order: CMOS 43h bit 2 (the CD-ROM first)
+4:      cmp     al, 7                           # boot order: CMOS 43h bits 4-2
         jne     41f
-        xor     byte ptr ds:[SU_DISK], 0x04
+        mov     al, ds:[SU_DISK]
+        call    boot_order
+        mov     dl, 6                           # (without the floppy hardware: 0 and 1, whatever was there)
+        cmp     byte ptr ds:[E_FD_STAT], 0
+        jne     42f
+        mov     dl, 2
+        call    su_cdfirst
+42:     add     al, cl
+        jns     43f
+        mov     al, dl
+        dec     al
+43:     cmp     al, dl
+        jb      44f
+        xor     al, al
+44:     shl     al, 2
+        and     byte ptr ds:[SU_DISK], 0xE3
+        or      ds:[SU_DISK], al
         ret
-41:     cmp     al, 5                           # CD-ROM: off, no disc, the discs, around
+41:     cmp     al, 6                           # floppy: no disk, the images that can be used, around
+        jne     45f
+        cmp     byte ptr ds:[E_FD_STAT], 2
+        jne     2b
+        mov     al, ds:[SU_FDSEL]
+46:     add     al, cl
+        jns     47f
+        mov     al, ds:[E_FD_N]
+47:     cmp     al, ds:[E_FD_N]
+        jbe     48f
+        xor     al, al
+48:     mov     ds:[SU_FDSEL], al
+        test    al, al
+        jz      2b
+        push    fs
+        push    ds
+        pop     fs
+        add     al, FD_SLOT - 1
+        call    cd_ident
+        pop     fs
+        mov     al, ds:[SU_FDSEL]
+        jc      46b                             # (not a floppy disk's size, too fragmented: the next one)
+        ret
+45:     cmp     al, 5                           # CD-ROM: off, no disc, the discs, around
         jne     2b
         cmp     byte ptr ds:[E_CD_STAT], 0
         je      2b
@@ -305,9 +356,28 @@ su_change:
         sub     ax, dx
 6:      mov     ds:[SU_CDSEL], al
         ret
+# SI = a boot order: AL = 1 the CD-ROM before the hard disk, else 0
+su_cdfirst:
+        push    si
+1:      mov     al, cs:[si]
+        inc     si
+        cmp     al, 3
+        je      1b
+        dec     al
+        pop     si
+        ret
 # the CD-ROM row into the settings: CMOS 43h bit 1 (off); a new disc (or none): 46h-4Ch from the drive's table
 su_cdsave:
         call    cd_poll_save                    # (the CD-ROM menu's change meanwhile; Setup's own row wins below)
+        mov     al, ds:[SU_FDSEL]               # the floppy row: 44h-45h, 4Dh
+        cmp     al, ds:[SU_FD0]
+        je      11f
+        push    fs
+        push    ds
+        pop     fs
+        call    fd_choose
+        pop     fs
+11:
         cmp     byte ptr ds:[E_CD_STAT], 0
         je      9f
         and     byte ptr ds:[SU_DISK], 0xFD
@@ -544,7 +614,7 @@ su_frame1:
         lea     si, msg_su_keys
         call    su_str
         mov     dh, SU_R0
-        mov     ch, SU_R0 + 8
+        mov     ch, SU_R0 + 9
         lea     si, msg_su_set
         call    su_box
         mov     dh, SU_R1
@@ -717,17 +787,62 @@ su_item:
         cmp     cl, 5
         je      su_cdval
         cmp     cl, 6
+        je      su_fdval
+        cmp     cl, 7
         je      su_bootval
         ret
-# the boot order row's value
+# the boot order row's value: the devices with commas (the floppy only where the bitstream has it)
 su_bootval:
         mov     dl, SU_VCOL - 1
         mov     bl, ds:[SU_TATTR]
-        lea     si, msg_su_bhd
-        test    byte ptr ds:[SU_DISK], 0x04
-        jz      1f
-        lea     si, msg_su_bcd
-1:      jmp     su_str
+        call    su_at
+        mov     al, ' '
+        call    su_chr
+        mov     al, ds:[SU_DISK]
+        call    boot_order
+        mov     cx, 3
+        xor     dl, dl                          # (DL: one was shown)
+1:      push    si
+        mov     al, cs:[si]
+        cmp     al, 3
+        jne     2f
+        cmp     byte ptr ds:[E_FD_STAT], 0
+        je      3f
+2:      test    dl, dl
+        jz      4f
+        lea     si, msg_cd_sep
+        call    su_puts
+4:      pop     si
+        push    si
+        movzx   si, byte ptr cs:[si]
+        shl     si, 1
+        mov     si, cs:[su_bdev - 2 + si]
+        call    su_puts
+        mov     dl, 1
+3:      pop     si
+        inc     si
+        loop    1b
+        mov     al, ' '
+        call    su_chr
+        mov     bl, SU_ATTR
+        jmp     su_pad
+# the floppy row's value: the disk's name / No disk
+su_fdval:
+        mov     dl, SU_VCOL - 1
+        mov     bl, ds:[SU_TATTR]
+        call    su_at
+        lea     si, msg_su_cdnone
+        mov     al, ds:[E_FD_STAT]
+        cmp     al, 1
+        jb      su_cdval1
+        lea     si, msg_su_fdnone
+        je      su_cdval1
+        lea     si, msg_su_fdno
+        mov     al, ds:[SU_FDSEL]
+        test    al, al
+        jz      su_cdval1
+        add     al, FD_SLOT - 1
+        jmp     su_cdval2
 # the CD-ROM row's value: Off / No disc / the disc's name (up to SU_CDW columns, "..." when cut), blanks after it to the
 # box's edge
         .set SU_CDW, SU_LEFT + SU_WIDTH - 2 - SU_VCOL - 1
@@ -745,6 +860,7 @@ su_cdval:
         lea     si, msg_su_cdno
         sub     al, 2
         jb      1f
+su_cdval2:
         push    fs
         push    ds
         pop     fs
@@ -766,6 +882,7 @@ su_cdval:
         lea     si, msg_su_dots
         call    su_puts
         jmp     su_pad
+su_cdval1:
 1:      call    su_puts                         # (a fixed text: blanks over a longer name)
         mov     bl, SU_ATTR
 # blanks in attribute BL from the cursor to the box's last inner column
@@ -1042,9 +1159,10 @@ su_max:   .byte  12, 31, 23, 59
 su_days:  .byte  31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31
 su_fcol:  .byte  SU_VCOL, SU_VCOL + 5, SU_VCOL + 8, SU_VCOL + 12, SU_VCOL + 15
 su_fsep:  .ascii "-- ::"
-su_rown:  .word  SU_R0 + 1, SU_R0 + 2, SU_R0 + 3, SU_R0 + 4, SU_R0 + 5, SU_R0 + 6, SU_R0 + 7
-su_labels: .word su_l0, su_l1, su_l2, su_lp, su_ld, su_lc, su_lb
-su_helps:  .word su_h0, su_h1, su_h2, su_hp, su_hd, su_hc, su_hb
+su_rown:  .word  SU_R0 + 1, SU_R0 + 2, SU_R0 + 3, SU_R0 + 4, SU_R0 + 5, SU_R0 + 6, SU_R0 + 7, SU_R0 + 8
+su_labels: .word su_l0, su_l1, su_l2, su_lp, su_ld, su_lc, su_lf, su_lb
+su_helps:  .word su_h0, su_h1, su_h2, su_hp, su_hd, su_hc, su_hf, su_hb
+su_bdev:   .word msg_su_bhd, msg_su_bcd, msg_su_bfd
 su_infos:  .word su_n0, su_i_cpu, su_n1, su_i_mem, su_n2, su_i_disk, su_n3, su_i_mouse, su_n4, su_i_bios
            .word su_n5, su_i_keep, 0
 su_l0:    .asciz "Date and time"
@@ -1063,10 +1181,15 @@ su_hc:    .asciz "The disc in the CD-ROM drive: one of the .ISO files in the SD\
 msg_su_cdno:   .asciz " No disc "
 msg_su_dots:   .asciz "..."
 msg_su_cdnone: .asciz " Not in this bitstream "
+su_lf:    .asciz "Floppy A:"
+su_hf:    .asciz "The disk in floppy drive A: one of the .IMG / .IMA files in the\nSD card's CDROMS partition, or no disk.  + / -: change.\nCtrl+Alt+Scroll Lock changes the disk at any time."
+msg_su_fdno:   .asciz " No disk "
+msg_su_fdnone: .asciz " No disk images on the card "
 su_lb:    .asciz "Boot order"
-su_hb:    .asciz "The drive the computer starts from first; the other one is next.\n+ / -: change.  F11 at the start screen: choose a drive once."
-msg_su_bhd:   .asciz " Hard disk, CD-ROM "
-msg_su_bcd:   .asciz " CD-ROM, Hard disk "
+su_hb:    .asciz "The drive the computer starts from first, and the ones after it.\n+ / -: change.  F11 at the start screen: choose a drive once."
+msg_su_bhd:   .asciz "Hard disk"
+msg_su_bcd:   .asciz "CD-ROM"
+msg_su_bfd:   .asciz "Floppy"
 su_h0:    .asciz "The date and time of the computer's clock.\nLeft / Right: the field.  + / - (PgUp / PgDn): change it,\nor type the digits."
 su_h1:    .asciz "Turn NumLock on when the computer starts.\n+ / -: On / Off."
 su_h2:    .asciz "Shorten the 5 second start screen to half a second.\n+ / -: On / Off."

@@ -113,7 +113,9 @@ reg  [2:0]  p_sp;
 always @(posedge clk) begin
     p_v <= in_v && !in_mul && !kl;
     p_mul <= in_v && in_mul && !kl;
-    if (in_v) begin
+    // (sys100 G2) the pass word without an enable (in_v came from go: ~300 flip-flops): A1 / M1 take it one cycle later,
+    // valid by p_v / p_mul
+    begin
         p_fmt <= in_fmt; p_pc <= in_cw[9:8]; p_rc <= in_cw[11:10]; p_um <= in_cw[4]; p_om <= in_cw[3]; p_tag <= in_tag;
         p_sa <= in_sa; p_sb <= in_sb;
         p_xa <= in_ea; p_xb <= in_eb;

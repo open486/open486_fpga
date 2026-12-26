@@ -20,6 +20,8 @@
 #   make menutests QUICK=1 DEFINES=UART_KBD   the CD-ROM disc menu (bios/sys/test/menutest.S): CARD=menu (the hotkey,
 #                                     a disc change, a restart), then CARD=menucold (that run's flash, no CMOS block),
 #                                     CARD=menuold (long names, a flash as a BIOS with 32-character names left it)
+#   make fdtests QUICK=1 DEFINES="UART_KBD FLOPPY"   floppy drive A: from images (bios/sys/test/fdtest.S; FD_CARDS in
+#                                     mkcddisk.py; fdmenucold takes the flash fdmenu left)
 # Results: build/out_<sysbios>_<disk>/ sim.log (POST codes, testbench), console.txt (port 8888h),
 # frame.ppm. JOBS limits the Verilator build's parallelism (other jobs share the machine).
 
@@ -35,6 +37,8 @@ TEST ?= disktest
 CARD ?=
 CAPTURE_AT ?= 0
 JOBS ?= 4
+# more Verilator options, e.g. VL_OPT="-O3 -CFLAGS -O2": a slower build, a faster run
+VL_OPT ?=
 MAX_CYCLES ?= 600000000
 
 ifeq ($(SYSBIOS),own)
@@ -68,9 +72,9 @@ INCS := $(PC_SOC_INCS)
 VL_FLAGS := --binary -j $(JOBS) -Wno-fatal -Wno-lint -Wno-style --timing $(INCS) --top-module tb_sysbios \
             -GCAPTURE=1 -GMAX_CYCLES=$(MAX_CYCLES) -GROM_HEX='"$(B)/rom.hex"' -GCFG_HEX='"$(B)/cfg.hex"' \
             -GFRAME_FILE='"$(B)/frame.ppm"' -GOUT_DIR='"$(B)"' \
-            $(addprefix +define+,$(DEFINES))
+            $(addprefix +define+,$(DEFINES)) $(VL_OPT)
 
-.PHONY: all model rom run clean sizetests cdtests boottests menutests
+.PHONY: all model rom run clean sizetests cdtests boottests menutests fdtests
 SIZE_CARDS := blank win98 osr25 cdroms nocsd large sdsc bitstream
 sizetests: $(B)/obj/Vtb_sysbios
 	@for c in $(SIZE_CARDS); do $(MAKE) -s run TEST=sizetest CARD=$$c > /dev/null 2>&1; \
@@ -92,6 +96,13 @@ menutests: $(B)/obj/Vtb_sysbios
 	@rm -f $(B)/menu_nv.hex
 	@for c in $(MENU_CARDS); do $(MAKE) -s run TEST=menutest CARD=$$c > /dev/null 2>&1; \
 	  printf '%-10s ' $$c; grep -a "menutest: \(PASS\|FAIL\)" $(B)/out_$(notdir $(SYSBIOS))_$(DISK)_$$c/console.txt || echo "no result"; done
+FD_CARDS := fd fd360 fd12 fddmf fd2880 fdro fdcdoff fdempty fdnone fdnopart fdboot fdnoboot fdnodisk fdlast fdf11 fdsetup \
+            fdmenu fdmenucold
+fdtests: $(B)/obj/Vtb_sysbios
+	@for c in $(FD_CARDS); do $(MAKE) -s run TEST=fdtest CARD=$$c > /dev/null 2>&1; o=$(B)/out_$(notdir $(SYSBIOS))_$(DISK)_$$c/console.txt; \
+	  printf '%-10s ' $$c; grep -a "fdtest: \(PASS\|FAIL\)" $$o || echo "no result"; \
+	  while IFS= read -r l; do tr -d '\r' < $$o | grep -aqxF -- "$$l" || echo "           FAIL: no line \"$$l\""; done < $(B)/cd_post.txt; \
+	  grep -a "^Floppy:\|^Not booting\|^Booting\|^fdtest: block" $$o | sed 's/^/           /'; done
 all: run
 
 $(B)/obj/Vtb_sysbios: $(DEPS)
@@ -114,8 +125,9 @@ ifeq ($(CARD),)
 	python3 $(ROOT)/bios/sys/test/mkdisk.py $(B)/disktest.bin $(B)/disktest.img
 	echo "+sd_bin=$(SD_IMG)" > $(B)/sd_args
 else
-	python3 $(ROOT)/bios/sys/test/$(if $(filter cdtest boottest menutest,$(TEST)),mkcddisk.py,mksizedisk.py) $(B)/disktest.bin $(B) \
-	    $(CARD) $(if $(QUICK),--quick-boot) $(if $(filter CD_AUDIO,$(DEFINES)),--cda) > $(B)/sd_args
+	python3 $(ROOT)/bios/sys/test/$(if $(filter cdtest boottest menutest fdtest,$(TEST)),mkcddisk.py,mksizedisk.py) $(B)/disktest.bin $(B) \
+	    $(CARD) $(if $(QUICK),--quick-boot) $(if $(filter CD_AUDIO,$(DEFINES)),--cda) $(if $(filter FLOPPY,$(DEFINES)),--fd) \
+	    $(if $(filter cdtest boottest menutest fdtest,$(TEST)),$(if $(filter UART_KBD,$(DEFINES)),--skip-logo)) > $(B)/sd_args
 endif
 
 run: $(B)/obj/Vtb_sysbios rom

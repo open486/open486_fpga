@@ -220,12 +220,12 @@ BOOT_CARDS = {
     'f11':     dict(kind='fd144', cd_first=False, keys=['down', 'enter'], boots='cd'),  # F11: the CD once
     'f11hd':   dict(kind='noemu', cd_first=True, keys=['down', 'enter'], boots='hd'),   # F11: the hard disk once
     'f11esc':  dict(kind='noemu', cd_first=False, keys=['down', 'esc'], boots='hd'),    # F11, Esc: the order
-    # Setup: DEL, 6 x Down to "Boot order", '=' (CD-ROM first), F10 (saved, a board reset): then the CD boots
+    # Setup: DEL, 7 x Down to "Boot order", '=' (CD-ROM first), F10 (saved, a board reset): then the CD boots
     'f11menu': dict(kind='noemu', cd_first=False, loadname='Another disc', boots='cd',
                     rawkeys=F11 + ['6000000 14', '0 11', '0 7e', '200000 f0', '0 7e', '0 f0', '0 11', '0 f0', '0 14'] +
                     KEY['down'] + KEY['enter'] + KEY['down'] + KEY['enter']),
     'setuporder': dict(kind='noemu', cd_first=False, boots='cd', reset=True,
-                       rawkeys=['0 00', '2000000 e0', '0 71', '200000 e0', '0 f0', '0 71'] + KEY['down'] * 6 +
+                       rawkeys=['0 00', '2000000 e0', '0 71', '200000 e0', '0 f0', '0 71'] + KEY['down'] * 7 +
                        ['6000000 55', '200000 f0', '0 55', '6000000 09', '200000 f0', '0 09']),
 }
 
@@ -248,6 +248,141 @@ MENU_CARDS = {
 }
 MENU_LONG = ['Alpha disc - a name longer than the 32 characters of old', 'Bravo disc - a name longer than the 32 characters of old',
              'Charlie disc - the third disc, its name over 32 characters as well']
+
+
+# Floppy drive A: (bios/sys/test/fdtest.S, TEST=fdtest; docs/FLOPPY.md). 'load': the image Setup chose, 'boots': what the
+# program must come from (0 the floppy, 0x80 the hard disk), 'order': CMOS 43h bits 4-2.
+FD_GEO = {160: (40, 1, 8), 180: (40, 1, 9), 320: (40, 2, 8), 360: (40, 2, 9), 720: (80, 2, 9), 1200: (80, 2, 15),
+          1440: (80, 2, 18), 1680: (80, 2, 21), 1722: (82, 2, 21), 2880: (80, 2, 36)}
+RIGHT = ['6000000 e0', '0 74', '200000 e0', '0 f0', '0 74']
+PLUS = ['6000000 55', '200000 f0', '0 55']
+FD_CARDS = {
+    'fd':       dict(load='Fragmented', cds=True, disks='all'),         # 1.44 MB in 5 pieces out of order; two unusable
+    'fd360':    dict(load='Disk 360'), 'fd12': dict(load='Disk 1200'), 'fddmf': dict(load='Disk 1680'),
+    'fd2880':   dict(load='Disk 2880'),
+    'fdro':     dict(load='Protected'),                                 # a read-only file: write protected
+    'fdcdoff':  dict(load='Disk 360', cds=True, off=True),              # the CD-ROM drive off
+    'fdempty':  dict(load=None),                                        # images, none chosen: no disk
+    'fdnone':   dict(load=None, disks=()),                              # no images: no drive
+    'fdnopart': dict(load=None, disks=(), label='DATA'),                # no CDROMS partition
+    'fdboot':   dict(load='Bootable', order=2, boots=0),
+    'fdnoboot': dict(load='Disk 360', order=2, post='Not booting from the floppy: not a bootable disk'),
+    'fdnodisk': dict(load=None, order=3, post='Not booting from the floppy: no disk'),
+    'fdlast':   dict(load='Bootable', order=0),                         # the hard disk first
+    'fdf11':    dict(load='Bootable', boots=0, keys=F11 + KEY['down'] + KEY['enter']),
+    # Setup: DEL, Down to "Floppy A:", '=' (its first image that can be used: Bootable), Down, '=' twice (Floppy first), F10
+    'fdsetup':  dict(load=None, boots=0, reset=True, want='Bootable',
+                     keys=['0 00', '2000000 e0', '0 71', '200000 e0', '0 f0', '0 71'] + KEY['down'] * 6 + PLUS +
+                     KEY['down'] + PLUS + PLUS + ['6000000 09', '200000 f0', '0 09']),
+    # the menu after the boot: Right to the floppy list, Down to the next image; then a restart; then a power-off
+    'fdmenu':   dict(load='Disk 1200', menu='Disk 1680', keys=['0 00', '0 00'] + HOTKEY + RIGHT + KEY['down'] + KEY['enter'],
+                     plus=' +board_reset +nv_out=%s'),
+    'fdmenucold': dict(load='Disk 1200', menu='Disk 1680', cold=True, plus=' +nv_in=%s'),
+}
+
+
+def fd_card(prog, m):
+    """A CARDS entry for FD_CARDS entry m and the hard disk's sectors 17-25 ('FDEX', fdtest.S), worked out from the rules."""
+    files = [dict(lfn=None, short='CDROMS     ', size=0, clusters=[], nt=0, attr=0x08)]
+    at = [100]
+
+    def disk(name, kb, pieces=None, attr=0x20, boot=False, ext='IMG', size=None):
+        size = size if size is not None else kb * 1024
+        n = (size + 4095) // 4096
+        if pieces is None:
+            pieces = [(0, n)]
+        cl = []
+        for off, k in pieces:                   # (off: from the file's own area)
+            cl += rng(at[0] + off, k)
+        assert len(cl) == n and len(set(cl)) == n, name
+        at[0] += max(o + k for o, k in pieces) + 3
+        tag = 0x40 + len(files)
+        data = bytearray()
+        for j in range((size + 511) // 512):
+            data += (b'FDT' + bytes((tag,)) + struct.pack('<I', j)).ljust(508, bytes((j * 7 + tag & 0xFF,))) + \
+                struct.pack('<I', (tag << 24 | j) ^ 0x5A5A5A5A)
+        if boot:
+            data[:17 * 512] = prog.ljust(17 * 512, b'\0')
+        files.append(dict(lfn='%s.%s' % (name, ext.lower()), short='FD%06d%s' % (len(files), ext), size=size, clusters=cl,
+                          nt=0, attr=attr, data=bytes(data[:size]), fd=tag, boot=boot, fdname=name))
+    sel = m.get('disks', 'some')
+    if sel:
+        disk('Disk 1680', 1680)
+        disk('Protected', 720, attr=0x21, ext='IMA')
+        disk('Disk 360', 360)
+        disk('Bootable', 1440, boot=True, pieces=[(0, 2), (200, 300), (100, 58)])
+        disk('Disk 1200', 1200)
+    if sel == 'all':
+        disk('Fragmented', 1440, pieces=[(300, 60), (0, 1), (100, 159), (3, 90), (400, 50)])
+        disk('Eight pieces', 160, pieces=[(6 * i, 5) for i in range(8)])
+        disk('Nine pieces', 160, pieces=[(6 * i, 5 if i < 7 else 2 + (i == 7)) for i in range(9)])
+        disk('A hard disk', 0, size=10 * 1024 * 1024)
+        disk('Odd size', 0, size=368640 + 100)
+        for kb in (180, 320, 720, 1722):
+            disk('Disk %d' % kb, kb)
+        disk('A name longer than the sixty-four characters that the table keeps, for a floppy', 160)
+    if m['load'] == 'Disk 2880':
+        disk('Disk 2880', 2880)
+    c = dict(spc=8, fat=64, root=[2, 3, 4], files=files, off=m.get('off', False), label=m.get('label', 'CDROMS'))
+    if m.get('cds'):
+        files += [dict(iso('One.iso', 'ONE     ISO', 4096, rng(7000, 1)), cd=1), iso('Two.iso', 'TWO     ISO', 2048, rng(7010, 1))]
+        if not c['off']:
+            c['load'] = 'Two'
+    spc, data0 = 8, P + 32 + 2 * 64
+
+    def ext_of(f):
+        r = []
+        for k, x in enumerate(f['clusters']):
+            if r and r[-1][0] + r[-1][2] == x:
+                r[-1][2] += 1
+            else:
+                r.append([x, k, 1])
+        return [(k * spc, data0 + (x - 2) * spc) for x, k, n in r]
+    imgs = sorted((f for f in files if 'fd' in f), key=lambda f: disc_name(f).upper()) if c['label'] == 'CDROMS' else []
+    table = bytearray(32 * 128)
+    bad = 0
+    for i, f in enumerate(imgs):
+        geo = [g for kb, g in FD_GEO.items() if kb * 1024 == f['size']]
+        e = ext_of(f) if geo else []
+        why = 0 if geo and len(e) <= 8 else (1 if geo else 4)
+        cy, h, s = geo[0] if geo else (0, 0, 0)
+        fl = (1 << 24 if why else len(e)) | (1 << 25 if disc_cut(f) else 0) | (1 << 26 if f['attr'] & 1 else 0)
+        bad += why != 0
+        table[128 * i:128 * i + 64] = disc_name(f)
+        struct.pack_into('<IIHBB', table, 128 * i + 64, fl, f['size'] // 512, cy, h, s)
+        for k, (ib, cb) in enumerate(e[:8]):
+            struct.pack_into('<H', table, 128 * i + 76 + 2 * k, ib)
+            struct.pack_into('<I', table, 128 * i + 92 + 4 * k, cb)
+        struct.pack_into('<I', table, 128 * i + 124, why)
+        f['ok'], f['geo'], f['ext'] = not why, (cy, h, s), e
+
+    def find(name):
+        for i, f in enumerate(imgs):
+            if f['fdname'] == name:
+                return i, f
+        return 0xFF, None
+    cur, f = find(m.get('want') or m['load'])
+    assert f is None or f['ok']
+    hdr = bytearray(512)
+    hdr[0:4] = b'FDEX'
+    fl = (1 if f and f['attr'] & 1 else 0) | (2 if m.get('menu') else 0) | (4 if m.get('cold') else 0) | \
+        (8 if m.get('boots', 0x80) == 0 or m.get('order', 0) in (2, 3) else 0)
+    struct.pack_into('<BBBBBBH', hdr, 4, m.get('boots', 0x80), 2 if imgs else 1, len(imgs), cur, bad, fl, len(imgs))
+    cy, h, s = f['geo'] if f else (80, 2, 18)
+    pc, ph, ps = (cy, h, s) if s >= 18 else (80, 2, 18)
+    struct.pack_into('<BBBBBB', hdr, 12, f['fd'] if f else 0, 17 if f and f['boot'] else 0, 6 if s == 36 else 4, pc - 1, ps, ph - 1)
+    if m.get('menu'):
+        i2, f2 = find(m['menu'])
+        assert i2 == cur + 1
+        struct.pack_into('<BBH', hdr, 18, i2, f2['fd'], mkbootcfg.cd_crc(m['menu']))
+    struct.pack_into('<HBBI', hdr, 24, cy, h, s, f['size'] // 512 if f else 0)
+    w = []
+    if f:
+        n = f['size'] // 512
+        w = [b - 2 for b, _ in f['ext'][1:]] + [4 * s * h - 3, n - 6]        # over the pieces' ends, a track's end, the disk's
+        w = [x for x in w if x > 17]
+    struct.pack_into('<%dH' % (len(w) + 1), hdr, 32, *w, 0xFFFF)
+    return c, bytes(hdr) + bytes(table)
 
 
 def nv_old_flash(path, name, size):
@@ -420,15 +555,22 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('prog')
     ap.add_argument('out')
-    ap.add_argument('card', choices=sorted(CARDS) + sorted(BOOT_CARDS) + sorted(MENU_CARDS))
+    ap.add_argument('card', choices=sorted(CARDS) + sorted(BOOT_CARDS) + sorted(MENU_CARDS) + sorted(FD_CARDS))
     ap.add_argument('--quick-boot', action='store_true')
     ap.add_argument('--cda', action='store_true', help='the bitstream has CD_AUDIO (the drive has tracks)')
+    ap.add_argument('--fd', action='store_true', help='the bitstream has FLOPPY (status bit 25)')
+    ap.add_argument('--skip-logo', action='store_true',
+                    help='UART_KBD: a card without typed keys of its own skips the start screen with the space bar')
     a = ap.parse_args()
     prog = open(a.prog, 'rb').read()
     assert len(prog) <= 17 * 512 and prog[510:512] == b'\x55\xaa' and prog[446:510] == bytes(64)
     b = BOOT_CARDS.get(a.card)
     mc = MENU_CARDS.get(a.card)
-    if mc:
+    fc = FD_CARDS.get(a.card)
+    if fc:
+        c, bhdr = fd_card(prog, fc)
+        b = dict(cd_first=False, keys=None, rawkeys=fc.get('keys'), reset=fc.get('reset'))
+    elif mc:
         c, bhdr = menu_card(mc)
         b = dict(cd_first=False, keys=None, rawkeys=mc.get('keys'))
     elif b:
@@ -489,7 +631,7 @@ def main():
             o.seek((data + (x - 2) * spc) * 512)
             o.write(raw[i * clb:(i + 1) * clb].ljust(clb, b'\0'))
         for t, f in enumerate(c['files']):
-            if f['attr'] != 0x20 or not f['clusters']:
+            if f['attr'] not in (0x20, 0x21) or not f['clusters']:
                 continue
             nb = (f['size'] + 511) // 512
             for j in range(nb):
@@ -629,7 +771,7 @@ def main():
                 break
     stat = 1 if not on else (3 if label_ok else 2)
     # bit 27: the tables complete (step 3: the BIOS sets it after writing them, card or not, when the drive is on)
-    status = 0x80000000 | (on << 30) | ((cur != 0xFF) << 29) | (on << 27) | (cda << 26) | (cur << 16) | (10 << 8) | \
+    status = 0x80000000 | (on << 30) | ((cur != 0xFF) << 29) | ((on or a.fd) << 27) | (a.fd << 25) | (cda << 26) | (cur << 16) | (10 << 8) | \
         CD_DISCS
     mask = 0xEEFFFFFF                    # (not: disc changed, loading)
     lsec = discs[cur]['sec'] if cur != 0xFF else 0
@@ -655,7 +797,7 @@ def main():
 
     # ---- the bitstream: Setup's CD-ROM settings in CMOS
     args = [os.path.join(a.out, 'cfg.hex'), '--hd', '%d,%d,%d' % HD, '--date', '2026-12-10']
-    if a.quick_boot and not (mc and mc['mode'] == 2):     # (menucold: no settings block; quick boot from the flash)
+    if a.quick_boot and not (mc and mc['mode'] == 2) and not (fc and fc.get('cold')):     # (menucold: no settings block; quick boot from the flash)
         args.append('--quick-boot')
     if c.get('off'):
         args.append('--cd-off')
@@ -663,12 +805,20 @@ def main():
         args += ['--cd-disc', '%s,%d' % (want[:32], want_size(c, discs))]
     if b and b['cd_first']:
         args.append('--boot-cd-first')
+    if fc and fc['load'] and not fc.get('cold'):
+        args += ['--fd-disk', fc['load']]
+    if fc and fc.get('order'):
+        args += ['--boot-order', str(fc['order'])]
     mkbootcfg.main(args)
     plus = '+sd_file=%s +sd_blocks=%d' % (img, BLOCKS)
     if b and (b.get('keys') or b.get('rawkeys')):
         kf = os.path.join(a.out, 'boot.keys')
         k = b.get('rawkeys') or F11 + sum((KEY[x] for x in b['keys']), [])
         open(kf, 'w').write('\n'.join(k) + '\n')
+        plus += ' +keys=%s' % kf
+    elif a.skip_logo:
+        kf = os.path.join(a.out, 'boot.keys')
+        open(kf, 'w').write('0 00\n100000 29\n200000 f0\n0 29\n')
         plus += ' +keys=%s' % kf
     if b and b.get('reset'):
         plus += ' +board_reset'
@@ -677,6 +827,10 @@ def main():
         if mc.get('oldnv'):
             nv_old_flash(nvf, MENU_LONG[1], 40)
         plus += mc['plus'] % nvf
+    if fc and 'plus' in fc:
+        plus += fc['plus'] % os.path.join(a.out, 'fdmenu_nv.hex')
+    if fc and 'post' in fc:
+        c['post'] = fc['post']
     post = c.get('post' if cda or 'post_nocda' not in c else 'post_nocda', [])
     with open(os.path.join(a.out, 'cd_post.txt'), 'w') as o:
         o.write(''.join(x + '\n' for x in ([post] if isinstance(post, str) else post)))

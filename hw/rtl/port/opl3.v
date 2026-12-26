@@ -99,7 +99,7 @@ reg         newm;                               // 0x105 bit 0: OPL3 mode
 reg         nts;                                // 0x08 bit 6
 reg         wse;                                // 0x01 bit 5
 reg  [7:0]  bd;                                 // 0xBD: AM / VIB depth, rhythm
-reg  [35:0] keyn;                               // key-on per operator (from the 0xB0 writes)
+reg  [17:0] keyn;                               // key-on per channel (from the 0xB0 writes)
 reg  [17:0] ntsl;                               // NTS as of each channel's last frequency update
 
 // the register file: 512 bytes { array, index } as written (0xE0 and 0xC0 as the chip
@@ -156,22 +156,11 @@ end
 
 // key on / off (0xB0-0xB8): a channel's two operators, all four for a 4-op pair's first
 // channel, nothing for its second one
-reg  [35:0] key_hit;
-always @(*) begin : kh
-    integer i;
-    /* verilator lint_off UNUSEDSIGNAL */
-    reg [10:0] d;
-    /* verilator lint_on UNUSEDSIGNAL */
-    for (i = 0; i < 36; i = i + 1) begin
-        d = sdec(i[5:0]);
-        key_hit[i] = d[10] == bank_w && ((d[8:5] == wcl && !w_s) || (w_p && d[8:5] == wcl + 4'd3));
-    end
-end
-
+// (both operators of a channel, so one bit a channel: keyn, below)
 always @(posedge clk or negedge rst_n) begin
     if (!rst_n) begin
         idx <= 8'd0; bank_w <= 1'b0; con4 <= 6'd0; newm <= 1'b0; nts <= 1'b0; wse <= 1'b0;
-        bd <= 8'd0; keyn <= 36'd0; ntsl <= 18'd0;
+        bd <= 8'd0; keyn <= 18'd0; ntsl <= 18'd0;
     end else begin
         if (wr && !a[0]) begin idx <= din; bank_w <= a[1]; end
         if (dat_wr) begin
@@ -195,7 +184,10 @@ always @(posedge clk or negedge rst_n) begin
                 ntsl[wch] <= nts;
                 if (w_p) ntsl[wch + 5'd3] <= nts;
             end
-            if (idx[7:4] == 4'hB && wcl < 4'd9) keyn <= (keyn & ~key_hit) | (key_hit & {36{din[5]}});
+            if (idx[7:4] == 4'hB && wcl < 4'd9) begin
+                if (!w_s) keyn[wch] <= din[5];
+                if (w_p)  keyn[wch + 5'd3] <= din[5];
+            end
         end
     end
 end
@@ -254,7 +246,7 @@ end
 
 // ---------------------------------------------------------------- sample engine
 reg         busy;
-reg  [3:0]  ph;                                 // step within the operator (0..13), 14: end
+reg  [3:0]  ph;                                 // step within the operator (0..13), 14-15: end
 reg  [5:0]  s;                                  // operator
 // chip-wide state
 reg  [22:0] noise;
@@ -268,7 +260,9 @@ reg  [3:0]  eg_add;
 reg  [1:0]  eg_lo;
 reg  [3:0]  hh;                                 // hi-hat phase bits 8, 7, 3, 2
 reg  [1:0]  tc;                                 // top-cymbal phase bits 5, 3
-reg  signed [19:0] acc_l, acc_r;
+(* use_dsp = "yes" *) reg signed [19:0] acc_l, acc_r;
+reg  signed [19:0] cl_r, cr_r;                  // (sys100 G) the operator's part, added a clock after step 13
+reg         acc_go;
 reg  signed [15:0] r_prev;                      // the right sample, output one sample later
 // latched for the operator
 reg  [7:0]  r20, r40, r60, r80, c0o, c0p, fa0, fb0;
@@ -337,7 +331,8 @@ wire [2:0]  blk  = fb0[4:2];
 // key one clock behind keyn / BD (85 MHz: the 36-way keyn[s] select -> envelope -> rout_n was one clock); s holds
 // for the operator's 14 steps and key is used at step 10, so it only sees a key write one clock later.
 reg         key;
-always @(posedge clk) key <= keyn[s] | dkey;
+wire [4:0]  s_chk   = { 1'b0, sd[8:5] } + (sd[10] ? 5'd9 : 5'd0);      // the operator's channel
+always @(posedge clk) key <= keyn[s_chk] | dkey;
 wire        egrst = key && gen == 2'd3;         // key on in release: restart the attack
 reg  [3:0]  reg_rate;
 always @(*) begin
@@ -387,6 +382,10 @@ end
 wire        eg_off = rout[8:3] == 6'h3F;
 reg  [8:0]  rout_c;
 reg  [1:0]  gen_c;
+// (sys100 Y5) the rate part registered at step 10, the envelope's next value at step 11 (written at 13; rout, gen, r80 hold)
+reg         key_r, r15_r;
+reg  [2:0]  shift_r;
+wire        egrst_r = key_r && gen == 2'd3;
 always @(*) begin : egc
     reg [8:0]  r0, inc;
     reg signed [10:0] ninv;
@@ -394,24 +393,24 @@ always @(*) begin : egc
     reg signed [10:0] ainc;
     /* verilator lint_on UNUSEDSIGNAL */
     r0 = rout;
-    if (egrst && rate_hi == 4'd15) r0 = 9'd0;                   // instant attack
-    if (gen != 2'd0 && !egrst && eg_off) r0 = 9'h1FF;
+    if (egrst_r && r15_r) r0 = 9'd0;                   // instant attack
+    if (gen != 2'd0 && !egrst_r && eg_off) r0 = 9'h1FF;
     inc = 9'd0;
     gen_c = gen;
     ninv = ~$signed({ 2'b00, rout });
     case (gen)
         2'd0: if (rout == 9'd0) gen_c = 2'd1;
-              else if (key && shift != 3'd0 && rate_hi != 4'd15) begin
-                  ainc = ninv >>> (3'd4 - shift);         // ~env >> (4 - shift), arithmetic
+              else if (key_r && shift_r != 3'd0 && !r15_r) begin
+                  ainc = ninv >>> (3'd4 - shift_r);         // ~env >> (4 - shift_r), arithmetic
                   inc = ainc[8:0];
               end
         2'd1: if ({ 1'b0, rout[8:4] } == ((r80[7:4] == 4'hF) ? 6'h1F : { 2'd0, r80[7:4] })) gen_c = 2'd2;
-              else if (!eg_off && !egrst && shift != 3'd0) inc = 9'd1 << (shift - 3'd1);
-        default: if (!eg_off && !egrst && shift != 3'd0) inc = 9'd1 << (shift - 3'd1);
+              else if (!eg_off && !egrst_r && shift_r != 3'd0) inc = 9'd1 << (shift_r - 3'd1);
+        default: if (!eg_off && !egrst_r && shift_r != 3'd0) inc = 9'd1 << (shift_r - 3'd1);
     endcase
     rout_c = r0 + inc;
-    if (egrst) gen_c = 2'd0;
-    if (!key) gen_c = 2'd3;
+    if (egrst_r) gen_c = 2'd0;
+    if (!key_r) gen_c = 2'd3;
 end
 // output level: envelope + total level + key scaling + tremolo
 wire signed [9:0] ksl_t = $signed({ 1'b0, kslrom(fnum[9:6]), 2'b00 }) - $signed({ 1'b0, 4'd8 - { 1'b0, blk }, 5'd0 });
@@ -551,12 +550,12 @@ always @(posedge clk) begin
     4'd8: fa0 <= rq;
     4'd9: begin fb0 <= rq; modo <= sq[25:13]; end
     4'd10: begin
-        eg_out_r <= eg_out; rout_n <= rout_c; gen_n <= gen_c;
+        eg_out_r <= eg_out; key_r <= key; shift_r <= shift; r15_r <= rate_hi == 4'd15;
         basef_r <= basef; pbase_r <= egrst ? 19'd0 : phase;
         pout_r <= phase[18:9];
         mod_r <= mod_c; w_r <= w_c; pan_r <= ~(s_p ? c0p[5:4] : c0o[5:4]);
     end
-    4'd11: begin use_rom_r <= use_rom; neg_r <= neg; cval_r <= cval; pinc_r <= pinc; end
+    4'd11: begin rout_n <= rout_c; gen_n <= gen_c; use_rom_r <= use_rom; neg_r <= neg; cval_r <= cval; pinc_r <= pinc; end
     4'd12: begin lsh_r <= lvc[12:8]; phase_n <= pbase_r + pinc_r; end
     default: ;
     endcase
@@ -568,10 +567,12 @@ always @(posedge clk or negedge rst_n) begin
         busy <= 1'b0; ph <= 4'd0; s <= 6'd0;
         noise <= 23'd1; lfo_t <= 10'd0; tpos <= 8'd0; trem <= 5'd0; vibpos <= 3'd0;
         egt <= 13'd0; eg_state <= 1'b0; eg_add <= 4'd0; eg_lo <= 2'd0; hh <= 4'd0; tc <= 2'd0;
-        acc_l <= 20'sd0; acc_r <= 20'sd0; r_prev <= 16'sd0;
+        acc_l <= 20'sd0; acc_r <= 20'sd0; r_prev <= 16'sd0; acc_go <= 1'b0; cl_r <= 20'sd0; cr_r <= 20'sd0;
         out_l <= 16'sd0; out_r <= 16'sd0; out_valid <= 1'b0;
     end else begin
-        out_valid <= 1'b0;
+        out_valid <= 1'b0; acc_go <= 1'b0;
+        cl_r <= cl_; cr_r <= cr_;
+        if (acc_go) begin acc_l <= acc_l + cl_r; acc_r <= acc_r + cr_r; end
         if (clr) begin
             clr_a <= clr_a + 9'd1;
             if (clr_a == 9'd511) clr <= 1'b0;
@@ -585,13 +586,13 @@ always @(posedge clk or negedge rst_n) begin
                 noise <= { noise[14] ^ noise[0], noise[22:1] };
             end
             4'd13: begin
-                acc_l <= acc_l + cl_;
-                acc_r <= acc_r + cr_;
+                acc_go <= 1'b1;
                 ph <= 4'd0;
                 s <= s + 6'd1;
                 if (s == 6'd35) ph <= 4'd14;
             end
-            4'd14: begin                                    // end of the sample
+            // (14: the last operator's part goes in)
+            4'd15: begin                                    // end of the sample
                 busy <= 1'b0;
                 out_l <= clip(acc_l); out_r <= r_prev; r_prev <= clip(acc_r); out_valid <= 1'b1;
                 tpos <= tp;

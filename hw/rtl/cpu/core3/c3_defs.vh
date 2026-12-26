@@ -95,7 +95,9 @@
                          // relative JMP / CALL the BTB did not predict (PTG unused)
 `define U_SOFT  313      // (cyc) a serializing micro-op after which D2 goes on without a restart (MOV to DS / ES / FS /
                          //  GS, POPF; not when D1 stopped behind it or the fetch stopped at a page marker)
-`define UW 314
+`define U_SEG   316:314  // (seglim) the segment of a memory access (ES CS SS DS FS GS), and
+`define U_SCK   317      // ... its limit and type are checked (not: descriptor, TSS, IDT / IVT and linear accesses)
+`define UW 318
 
 // forwarding record (A2, M, E, W -> A1; W -> A2 / M operand refresh):
 //   { valid, wr, rd[3:0], result ok, spw, spr[3:0], result[31:0], step value[31:0] }

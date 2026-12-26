@@ -7,10 +7,12 @@
 # A bitstream without it reads FFFFh there; nothing is ever written then. The hardware only reaches two 64 KB
 # flash blocks (F90000h, FD0000h); of each the first 4 KB hold 256 slots of 16 bytes.
 # Record: 0 'V', 1 'S', 2 type, 4-5 sequence number (one count for both types), 14-15 CRC-16 (CCITT, FFFFh) of 0-13.
-#   type 1, settings: 3 flags (CMOS 42h), 6-11 year, century, month, day, hour, minute (BCD), 12-13 CMOS 43h / 44h
+#   type 1, settings: 3 flags (CMOS 42h), 6-11 year, century, month, day, hour, minute (BCD), 12 CMOS 43h (13: 0)
 #   type 2, display position (pos.S): 6-12 the ten values + 16, 5 bits each (BIOS builds before it skip type 2)
 #   type 3, the CD-ROM disc (cd.S): 3 flags (CMOS 46h: bit 0 a disc chosen), 6-7 the CRC-16 of its name, 8-11 its size in
 #      2048-byte sectors (CMOS 47h-4Ch), 12 = 1 when the disc menu wrote it (flash_nv.v; BIOS builds before it skip type 3)
+#   type 4, the disk in floppy drive A: (floppy.S): 3 flags (CMOS 4Dh: bit 0 a disk chosen), 6-7 the CRC-16 of its name (CMOS
+#      44h-45h), 12 = 1 when the menu wrote it (BIOS builds before it skip type 4)
 # The disc menu changes discs after the boot, when the port is locked: nv_arm gives flash_nv the next free slot (in
 # the block of the newest record, below 254) and sequence number before the lock, and flash_nv writes the menu's type 3
 # records there itself.
@@ -45,6 +47,8 @@
         .set NV_SRC,    E_TMP + 0x92    # word: the record nv_write writes
         .set NV_CREC,   E_TMP + 0xA0    # the newest valid CD-ROM disc record (type 3)
         .set NV_CBEST,  E_TMP + 0xB0    # word: its address, FFFFh none
+        .set NV_FREC,   E_TMP + 0xC0    # the newest valid floppy disk record (type 4)
+        .set NV_FBEST,  E_TMP + 0xD0    # word: its address, FFFFh none
 
 # CF = no settings flash in this bitstream
 nv_present:
@@ -170,6 +174,7 @@ nv_scan:
         mov     word ptr ds:[NV_BEST], 0xFFFF
         mov     word ptr ds:[NV_PBEST], 0xFFFF
         mov     word ptr ds:[NV_CBEST], 0xFFFF
+        mov     word ptr ds:[NV_FBEST], 0xFFFF
         call    nv_unlock
         jc      9f
         xor     bp, bp                          # the block
@@ -200,6 +205,10 @@ nv_scan:
         mov     bx, NV_CBEST
         mov     di, NV_CREC
         cmp     byte ptr ds:[si + 2], 3
+        je      6f
+        mov     bx, NV_FBEST
+        mov     di, NV_FREC
+        cmp     byte ptr ds:[si + 2], 4
         jne     5f
 6:      call    nv_crc
         cmp     ax, ds:[si + 14]
@@ -259,7 +268,7 @@ nv_save:
         mov     byte ptr ds:[NV_NEW + 2], 1
         mov     al, ds:[E_SETTINGS + 2]
         mov     ds:[NV_NEW + 3], al
-        mov     ax, ds:[E_SETTINGS + 3]
+        movzx   ax, byte ptr ds:[E_SETTINGS + 3]
         mov     ds:[NV_NEW + 12], ax
         jmp     nv_put
 # save a display position record from E_POS (pos.S). CF = failed
@@ -280,6 +289,19 @@ nv_save_cd:
         mov     ax, ds:[E_SETTINGS + 11]
         mov     ds:[NV_NEW + 10], ax
         mov     word ptr ds:[NV_NEW + 12], 0
+        jmp     nv_put
+# save a floppy disk record from E_SETTINGS + 4-5, 13 (floppy.S). CF = failed
+nv_save_fd:
+        call    nv_scan
+        jc      nv_fail
+        mov     byte ptr ds:[NV_NEW + 2], 4
+        mov     al, ds:[E_SETTINGS + 13]
+        mov     ds:[NV_NEW + 3], al
+        xor     eax, eax
+        mov     ds:[NV_NEW + 8], eax
+        mov     ds:[NV_NEW + 12], ax
+        mov     ax, ds:[E_SETTINGS + 4]
+        mov     ds:[NV_NEW + 6], ax
         jmp     nv_put
 # NV_NEW (type and contents set): sequence number, CRC, into the block of the newest record of any type
 nv_put:
@@ -306,7 +328,7 @@ nv_newest:
         mov     ax, ds:[si]
         mov     dx, cx
 8:      add     bx, 4
-        cmp     bx, 12
+        cmp     bx, 16
         jb      7b
         ret
 1:      xor     di, di                          # DI = the block to write (0 or 2: the index of NV_FREE)
@@ -361,7 +383,7 @@ nv_carry:
         xor     bx, bx
 1:      mov     al, bl
         shr     al, 2
-        inc     al                              # (type 1, 2, 3)
+        inc     al                              # (type 1 .. 4)
         cmp     al, ds:[NV_NEW + 2]
         je      2f
         mov     si, cs:[nv_types + bx]
@@ -380,7 +402,7 @@ nv_carry:
         call    nv_write                        # (a failure loses only that copy: the new record goes on)
         pop     bx
 2:      add     bx, 4
-        cmp     bx, 12
+        cmp     bx, 16
         jb      1b
         ret
 # the record at NV_SRC -> NV_ADDR and compare. CF = it did not take
@@ -481,5 +503,5 @@ nv_lock:
         .section .rodata
 nv_keys: .byte  0x56, 0x4E, 0xA9, 0xB1
         .p2align 1
-nv_types: .word NV_BEST, NV_REC, NV_PBEST, NV_PREC, NV_CBEST, NV_CREC     # per type: its newest record's address, copy
+nv_types: .word NV_BEST, NV_REC, NV_PBEST, NV_PREC, NV_CBEST, NV_CREC, NV_FBEST, NV_FREC     # per type: its newest record's address, copy
         .text

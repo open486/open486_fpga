@@ -3,13 +3,14 @@
 """Set up an SD card for the board: the PC's hard disk, then a CDROMS partition with the disc images.
 
   sudo tools/sdcard.py list                       the removable disks this computer sees
-  sudo tools/sdcard.py show  DEVICE               the card's partitions and its discs
+  sudo tools/sdcard.py show  DEVICE               the card's partitions, its discs and its floppy images
   sudo tools/sdcard.py setup DEVICE [ISO ...]     ERASE the card and lay it out (asks the questions below)
   sudo tools/sdcard.py cdroms DEVICE              add CDROMS in the free space after the PC's partitions
                                                   (keeps them: for a card that already has an install)
   sudo tools/sdcard.py add   DEVICE ISO ...       copy disc images into CDROMS (.iso; .cue / .chd become an .iso
-                                                  of their data track: tools/discimg.py)
-  sudo tools/sdcard.py remove DEVICE NAME ...     delete disc images from CDROMS
+                                                  of their data track: tools/discimg.py), and floppy
+                                                  images for drive A: (.img / .ima; docs/FLOPPY.md)
+  sudo tools/sdcard.py remove DEVICE NAME ...     delete disc or floppy images from CDROMS
 
 setup's questions (or give them as options):
   --pc-size SIZE      the PC's hard disk, e.g. 16G or 8000M (the rest of the card is CDROMS)
@@ -433,15 +434,22 @@ class Fat32:
                 return True
         return False
 
-    def discs(self):
+    def images(self, exts):
+        """The root directory's files with one of these extensions: (name, size, pieces, attributes), by name."""
         out = []
         for e in self.entries():
-            if e['attr'] & 0x18 or not e['name'].lower().endswith('.iso'):
+            if e['attr'] & 0x18 or not e['name'].lower().endswith(exts):
                 continue
             ch = self.chain(e['clus'])
             pieces = 1 + sum(1 for a, b in zip(ch, ch[1:]) if b != a + 1) if ch else 0
-            out.append((e['name'], e['size'], pieces))
+            out.append((e['name'], e['size'], pieces, e['attr']))
         return sorted(out, key=lambda x: x[0].lower())
+
+    def discs(self):
+        return [x[:3] for x in self.images(('.iso',))]
+
+    def floppies(self):
+        return self.images(('.img', '.ima'))
 
 
 def find_cdroms(disk):
@@ -491,6 +499,16 @@ TYPES = {0x01: 'FAT12', 0x04: 'FAT16 <32M', 0x05: 'extended', 0x06: 'FAT16', 0x0
          0x83: 'Linux', 0xEE: 'GPT'}
 
 
+# The floppy disks the BIOS knows, by the image's size in KB (bios/sys/floppy.S fd_sizes), and its limits
+FD_KINDS = {160: '160 KB', 180: '180 KB', 320: '320 KB', 360: '360 KB', 720: '720 KB', 1200: '1.2 MB', 1440: '1.44 MB',
+            1680: '1.68 MB', 1722: '1.72 MB', 2880: '2.88 MB'}
+FD_MAX, FD_PIECES = 32, 8
+
+
+def fd_kind(size):
+    return FD_KINDS.get(size // 1024) if size % 1024 == 0 else None
+
+
 def mb(sectors):
     return '%d MB' % (sectors * SECTOR // 1000000)
 
@@ -524,6 +542,19 @@ def show(disk):
         print('  Discs (%d):' % len(d))
         for name, size, pieces in d:
             print('    %-64s %8s%s' % (name, human(size), '' if pieces <= 1 else '  (%d pieces)' % pieces))
+        d = f.floppies()
+        print('  Floppies (%d):' % len(d))
+        for name, size, pieces, attr in d:
+            notes = ['%d pieces' % pieces] if pieces > 1 else []
+            if attr & 0x01:
+                notes.append('write protected')
+            if not fd_kind(size):
+                notes.append('cannot be used: not the size of a floppy disk')
+            elif pieces > FD_PIECES:
+                notes.append('cannot be used: more than %d pieces, copy it again' % FD_PIECES)
+            print('    %-64s %8s%s' % (name, fd_kind(size) or human(size), '  (%s)' % '; '.join(notes) if notes else ''))
+        if len(d) > FD_MAX:
+            print('    The PC lists only %d of them.' % FD_MAX)
         print('  Free: %d MB' % (f.free_clusters() * f.csize >> 20))
     else:
         print('  No CDROMS partition. The PC sees a hard disk of %s.' % mb(bios_disk(parts, disk.sectors)))

@@ -5,7 +5,7 @@
 #   make image      -> build/rom/sys/bios96.bin    (+ build/rom/vga/vgabios.bin: the 96 KB flash image)
 ROOT  := ../..
 B     := $(ROOT)/build/rom/sys
-VERSION ?= 0.2.3
+VERSION ?= 0.2.5
 LOG   ?= 0
 SRCS  := $(wildcard *.S inc/*.inc)
 

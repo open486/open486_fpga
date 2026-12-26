@@ -1,7 +1,7 @@
 // Copyright 2026 Vayner Systems - Apache License 2.0 (see LICENSE / NOTICE)
 //
 // The PC's ISA DMA: two 8237s and the page registers.
-//   00h-0Fh  slave: channels 0-3, 8-bit (channel 1: the Sound Blaster)
+//   00h-0Fh  slave: channels 0-3, 8-bit (channel 1: the Sound Blaster; 2: the floppy controller, fdc.v)
 //   C0h-DFh  master: channels 4-7, 16-bit, at even ports (4: the cascade; 5: the Sound Blaster 16's high DMA)
 //   80h-8Fh  page registers (87h 83h 81h 82h for channels 0-3, 8Fh 8Bh 89h 8Ah for 4-7; all 16 read back what was
 //            written - 80h is also the BIOS POST code port)
@@ -48,6 +48,10 @@ module dma8237 (
     input       [7:0]   dev_data8,
     input               dreq5,
     output reg          dack5,
+    input               dreq2,                  // channel 2 (8-bit; its data on dack_data8 too)
+    output reg          dack2,
+    output reg          dtc2,                   // with dack2: the last byte
+    input       [7:0]   dev_data2,
     output reg  [15:0]  dack_data16,
     input       [15:0]  dev_data16
 );
@@ -75,7 +79,7 @@ wire [15:0] c_cur = cur[c_idx];
 wire [15:0] c_base = base[c_idx];
 wire [3:0]  c_bit = 4'd1 << wdata[1:0];
 wire [3:0]  hw_req [0:1];
-assign hw_req[0] = { 2'b00, dreq1, 1'b0 };
+assign hw_req[0] = { 1'b0, dreq2, dreq1, 1'b0 };
 assign hw_req[1] = { 2'b00, dreq5, 1'b0 };
 
 // ---------------------------------------------------------------- engine
@@ -127,8 +131,9 @@ always @(posedge clk) begin
         for (k = 0; k < 8; k = k + 1) mode[k] <= 6'd0;
         es <= E_IDLE; e_ctl <= 1'b0; e_ch <= 2'd0;
         b_read <= 1'b0; b_write <= 1'b0; w_read <= 1'b0; w_write <= 1'b0; dack1 <= 1'b0; dack5 <= 1'b0;
+        dack2 <= 1'b0; dtc2 <= 1'b0;
     end else begin
-        dack1 <= 1'b0; dack5 <= 1'b0;
+        dack1 <= 1'b0; dack5 <= 1'b0; dack2 <= 1'b0; dtc2 <= e_tc;
 
         // ---- register reads
         if (rd) begin
@@ -156,7 +161,7 @@ always @(posedge clk) begin
 
         // ---- the engine (a CPU write to the channel registers holds it a clock)
         case (es)
-        E_IDLE: if (any && !dack1 && !dack5) begin
+        E_IDLE: if (any && !dack1 && !dack5 && !dack2) begin
             e_ctl <= pick_ctl; e_ch <= pick_ch; es <= E_LA;
         end
         E_LA: begin e_addr <= cur[e_idx_a]; e_page <= page[pg(e_ctl, e_ch)]; es <= E_LC; end
@@ -166,7 +171,7 @@ always @(posedge clk) begin
             if (!e_ctl) begin
                 b_address <= { 8'd0, e_page, e_addr };
                 b_read <= e_mode[1:0] == 2'b10;
-                b_write <= e_mode[1:0] == 2'b01; b_writedata <= (e_ch == 2'd1) ? dev_data8 : 8'hFF;
+                b_write <= e_mode[1:0] == 2'b01; b_writedata <= (e_ch == 2'd1) ? dev_data8 : (e_ch == 2'd2) ? dev_data2 : 8'hFF;
             end else begin
                 w_address <= { 8'd0, e_page[7:1], e_addr, 1'b0 };
                 w_read <= e_mode[1:0] == 2'b10;
@@ -179,12 +184,14 @@ always @(posedge clk) begin
             if (b_read || w_read) es <= E_DATA;
             else begin                                                                          // write / verify: done
                 if (e_ch == 2'd1) begin dack1 <= !e_ctl; dack5 <= e_ctl; end
+                if (e_ch == 2'd2) dack2 <= !e_ctl;
                 es <= E_WA;
             end
         end
         E_DATA: if (e_ctl ? w_readdatavalid : b_readdatavalid) begin
             dack_data8 <= b_readdata; dack_data16 <= w_readdata;
             if (e_ch == 2'd1) begin dack1 <= !e_ctl; dack5 <= e_ctl; end
+            if (e_ch == 2'd2) dack2 <= !e_ctl;
             es <= E_WA;
         end
         E_WA: if (!c_wr) es <= E_WC;

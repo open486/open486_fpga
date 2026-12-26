@@ -47,6 +47,7 @@ module flash_nv #(
     output reg          idle_ok,                // the flash is not busy (since the reset): the boot loader may read
     input               enable,                 // the boot loader is done (until then commands are ignored)
     input               hw_req,                 // the disc menu's record (a pulse)
+    input               hw_fd,                  // (FLOPPY) ... the floppy drive's: type 4 instead of 3
     input       [7:0]   hw_flags,
     input       [15:0]  hw_ncrc,
     input       [31:0]  hw_size,
@@ -93,6 +94,11 @@ reg [31:0] h_cfg;
 reg        h_armed, h_blk, h_pend;
 reg [7:0]  h_slot;
 reg [15:0] h_seq;
+`ifdef FLOPPY
+reg        h_fd, w_fd;                          // type 4: the floppy image (docs/FLOPPY.md)
+`else
+wire       w_fd = 1'b0;
+`endif
 reg [7:0]  h_fl, w_fl;                          // the request / the record being written
 reg [15:0] h_nc, w_nc, h_crc;
 reg [31:0] h_sz, w_sz;
@@ -101,7 +107,7 @@ reg [4:0]  h_i;
 localparam [2:0] H_IDLE = 3'd0, H_CRC = 3'd1, H_OPEN = 3'd2, H_BYTES = 3'd3, H_DONE = 3'd4;
 function [7:0] rec_byte(input [3:0] i);
     case (i)
-    4'd0: rec_byte = 8'h56;         4'd1: rec_byte = 8'h53;          4'd2: rec_byte = 8'h03;      4'd3: rec_byte = w_fl;
+    4'd0: rec_byte = 8'h56;         4'd1: rec_byte = 8'h53;          4'd2: rec_byte = w_fd ? 8'h04 : 8'h03;      4'd3: rec_byte = w_fl;
     4'd4: rec_byte = h_seq[7:0];    4'd5: rec_byte = h_seq[15:8];    4'd6: rec_byte = w_nc[7:0];  4'd7: rec_byte = w_nc[15:8];
     4'd8: rec_byte = w_sz[7:0];     4'd9: rec_byte = w_sz[15:8];     4'd10: rec_byte = w_sz[23:16]; 4'd11: rec_byte = w_sz[31:24];
     4'd12: rec_byte = 8'h01;        4'd13: rec_byte = 8'h00;         4'd14: rec_byte = h_crc[7:0]; default: rec_byte = h_crc[15:8];
@@ -124,6 +130,10 @@ always @(posedge clk) begin
     end else begin
         // ---- the disc record: a request (once armed), its CRC, the program (only after LOCK: no BIOS transfer then)
         if (hw_req && h_armed) begin h_pend <= 1'b1; h_fl <= hw_flags; h_nc <= hw_ncrc; h_sz <= hw_size; end
+`ifdef FLOPPY
+        if (hw_req && h_armed) h_fd <= hw_fd;
+        if (h_st == H_IDLE && h_pend && dead && st == IDLE && h_slot < 8'd254) w_fd <= h_fd;
+`endif
         case (h_st)
         H_IDLE: if (h_pend && dead && st == IDLE && h_slot < 8'd254) begin
             h_pend <= hw_req; w_fl <= h_fl; w_nc <= h_nc; w_sz <= h_sz;

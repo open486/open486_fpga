@@ -25,12 +25,11 @@ module pit8254 #(
 
 // ---------------------------------------------------------------- 1.193182 MHz
 localparam [31:0] F = 1193182;
-reg [31:0] acc;
+reg signed [28:0] acc;                          // (-CLK_HZ .. F: one adder; its sign says a tick is due)
 reg        tick;                                // one clk per PIT clock
 always @(posedge clk) begin
-    if (!rst_n) begin acc <= 32'd0; tick <= 1'b0; end
-    else if (acc + F >= CLK_HZ) begin acc <= acc + F - CLK_HZ; tick <= 1'b1; end
-    else begin acc <= acc + F; tick <= 1'b0; end
+    if (!rst_n) begin acc <= 29'sd0; tick <= 1'b0; end
+    else begin acc <= acc + (acc[28] ? $signed(F[28:0]) : $signed(F[28:0] - CLK_HZ[28:0])); tick <= !acc[28]; end
 end
 
 // ---------------------------------------------------------------- port 61h

@@ -48,7 +48,7 @@ sudo tools/sdcard.py setup /dev/sdX [ISO ...]     # a new card: ERASES it, asks 
 sudo tools/sdcard.py cdroms /dev/sdX              # a card with an install already: CDROMS in the free space after it
 sudo tools/sdcard.py add /dev/sdX file.iso ...    # copy discs in (in one piece; .cue and .chd too, below)
 sudo tools/sdcard.py remove /dev/sdX file.iso     # delete a disc
-sudo tools/sdcard.py show /dev/sdX                # partitions, the disk size the PC sees, the discs
+sudo tools/sdcard.py show /dev/sdX                # partitions, the disk size the PC sees, the discs, the floppies
 ```
 
 `setup` asks two things (or give `--pc-size` / `--pc-fs`):
@@ -163,6 +163,7 @@ Disk Utility can't add a partition after an existing MBR one without risk to it:
   is cut at 64 (shown ending in "..."). The POST line, Setup and the F11 menu show as much as fits on their line,
   ending in "..." when cut; the disc menu (Ctrl+Alt+Scroll Lock) shows all 64.
 - Each image must be under 4 GB (a FAT32 limit). CD images are; DVD images may not be.
+  With bitstreams before 26 Dec 2026's floppy build, images of 1 GiB and more read wrong data past 1 GiB: do not use them there.
 - Images don't need to be contiguous: copy, delete and replace freely. The drive follows each file's clusters.
 - The drive reads data discs (2048-byte sectors). `sdcard.py add` also takes a **`.cue`** (with its `.bin` files)
   or a **`.chd`** (MAME's compressed format; needs MAME's `chdman`: `sudo apt install mame-tools`) and writes the
@@ -194,6 +195,9 @@ POST shows one CD-ROM line:
 - Or at any time with the disc menu (section 4a), without a restart.
 
 ## 4a. The disc menu: Ctrl+Alt+Scroll Lock
+
+(With the floppy drive in the bitstream the menu has a second list, `Floppy A:`, for the `.img` / `.ima` files in the
+same partition: Left / Right change over. [FLOPPY.md](FLOPPY.md))
 
 Hold **Ctrl** and **Alt** and press **Scroll Lock** - in Windows, in DOS, in a game, in Setup or at the start screen.
 A box opens in the middle of the screen, over whatever is there (text or graphics, any resolution):

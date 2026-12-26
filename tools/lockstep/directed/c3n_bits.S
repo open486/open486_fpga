@@ -27,6 +27,8 @@ pm32:   mov     ax, 0x10
         mov     ds, ax
         mov     es, ax
         mov     ss, ax
+        mov     fs, ax                          # (fs: / gs: at 30000h below: over the real-mode limit)
+        mov     gs, ax
         mov     esp, 0x7000
         mov     esi, 0x30000
         mov     dword ptr [esi], 0x80000001

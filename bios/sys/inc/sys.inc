@@ -18,6 +18,8 @@
         .set B_MIDNIGHT,  0x70
         .set B_BREAK,     0x71          # bit 7: Ctrl+Break
         .set B_RESET,     0x72          # 1234h: warm boot
+        .set B_FDSTAT,    0x41          # last INT 13h status (floppy)
+        .set B_FDMEDIA,   0x90          # drive A:'s media state (17h: 1.44 MB, established)
         .set B_HDSTAT,    0x74          # last INT 13h status (hard disk)
         .set B_HDCOUNT,   0x75          # number of hard disks
         .set B_KBSTART,   0x80          # keyboard buffer start offset
@@ -37,6 +39,13 @@
         .set E_MDATA,     0x28          # packet bytes (8)
         .set E_FDPT0,     0x3D          # fixed disk parameter table, drive 80h (16 bytes)
         .set E_FDPT1,     0x4D          # (drive 81h: empty)
+        # floppy drive (floppy.S; the images are listed by cd.S)
+        .set E_FD_STAT,   0x60          # 0 no floppy hardware, 1 no images on the card (no drive), 2 drive A:
+        .set E_FD_N,      0x61          # images in the drive's table
+        .set E_FD_CUR,    0x62          # the one in the drive (FFh: none)
+        .set E_CD_LB,     0x63          # (cd_insert: the list's first entry)
+        .set E_FD_TOT,    0x64          # *.IMG / *.IMA files found (word)
+        .set E_FD_BAD,    0x66          # images that cannot be used
         .set E_HD_PCYL,   0x70          # physical (IDENTIFY) geometry
         .set E_HD_PHEAD,  0x72
         .set E_HD_PSPT,   0x74
@@ -157,7 +166,16 @@
         .set E_EL_HEAD,   0xF6
         .set E_EL_SPT,    0xF7
         .set E_EL_DRV,    0xF8          # the CD's drive number: 00h floppy, 80h hard disk emulation, E0h no emulation
-        .set E_BOOT1,     0xF9          # F11's choice, once: 0 none, 1 hard disk, 2 CD-ROM
+        .set E_BOOT1,     0xF9          # F11's choice, once: 0 none, 1 hard disk, 2 CD-ROM, 3 floppy
         .set E_CD_CUE,    0xFA          # .cue discs that cannot be loaded (a bad cue sheet, or no CD audio)
         .set E_CD_WN,     0xFC          # files to walk (word, POST)
         .set E_TMP,       0x100         # 512-byte scratch buffer (IDENTIFY), offset in the EBDA
+        # floppy images (floppy.S)
+        .set FD_BASE,  0x90             # the images in cd.S's list (CD_LSEG, 128 bytes each): entries 90h-AFh
+        .set FD_MAX,   32
+        .set FD_XT,    0x6000           # (CD_LSEG) each image's extents: 8 words, then 8 dwords (64 bytes)
+        .set FD_XMAX,  8
+        .set FD_SLOT,  32               # its slot in the drive's table: 32 + n
+        .set FDR_BUF,  0x40000          # the port's pointers: the sector buffer, block / status, command
+        .set FDR_BLK,  0x50000
+        .set FDR_CMD,  0x50001

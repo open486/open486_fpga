@@ -4,6 +4,7 @@ the CMOS image (rtc146818.v) and the hard disk's IDENTIFY data and geometry (ide
 
     mkbootcfg.py out.hex [--date 2026-11-13] [--hd CYL,HEADS,SPT [--hd-base SECTOR]] [--quick-boot]
                          [--hd-size-bitstream] [--cd-off] [--cd-disc NAME,SECTORS] [--boot-cd-first]
+                         [--fd-disk NAME] [--boot-order 0-5]
 
 Each line is one 64-bit entry {dev[7:0], 00, addr[15:0], data[31:0]}; dev FF ends it.
 Devices: 2 = the RTC's CMOS (addresses 00h-7Fh), 3 = the hard disk.
@@ -14,7 +15,8 @@ template (heads, sectors) and the size it keeps when the card's size is unknown 
 (--hd-size-bitstream: that setting in the CMOS settings block, for simulations). --cd-off / --cd-disc: Setup's CD-ROM
 row in the settings block (the drive off; the disc to load: its name as the drive's disc table has it and its size in
 2048-byte sectors, bios/sys/cd.S), for simulations. --boot-cd-first: Setup's boot order "CD-ROM, Hard disk" (CMOS 43h
-bit 2, bios/sys/boot.S), for simulations.
+bit 2, bios/sys/boot.S), for simulations. --fd-disk: the disk image Setup chose for floppy drive A: (its name in the
+drive's table, bios/sys/floppy.S); --boot-order: CMOS 43h bits 4-2 (boot.S boot_orders).
 """
 import argparse
 import datetime
@@ -39,7 +41,7 @@ def cd_crc(name):
 
 
 def cmos_image(date, fdd_type=0, hd=None, boot_floppy=False, quick=False, hd_bits=False, cd_off=False, cd_disc=None,
-               cd_first=False):
+               cd_first=False, fd_disk=None, order=0):
     """128 bytes. hd = (cylinders, heads, spt) or None; cd_disc = (name, sectors) or None."""
     c = [0] * 128
     c[0x00] = 0x00                      # seconds
@@ -78,10 +80,13 @@ def cmos_image(date, fdd_type=0, hd=None, boot_floppy=False, quick=False, hd_bit
         none = cyl <= 1024 and heads <= 16 and spt <= 63
         large = not none and cyl * heads <= 131072
         c[0x39] = 0 if none else (1 if large else 2)  # ATA translation
-    if quick or hd_bits or cd_off or cd_disc or cd_first:   # BIOS settings block (bios/sys/settings.S): quick boot
+    if quick or hd_bits or cd_off or cd_disc or cd_first or fd_disk or order:   # BIOS settings block (bios/sys/settings.S): quick boot
         c[0x40], c[0x41] = 0x56, 0x01   # (0.5 s logo), hard disk size: Bitstream, the CD-ROM drive off, its disc,
         c[0x42] = 0x02 if quick else 0x00                       # the boot order
-        c[0x43] = (0x01 if hd_bits else 0x00) | (0x02 if cd_off else 0x00) | (0x04 if cd_first else 0x00)
+        c[0x43] = (0x01 if hd_bits else 0x00) | (0x02 if cd_off else 0x00) | (0x04 if cd_first else 0x00) | order << 2
+        if fd_disk:
+            crc = cd_crc(fd_disk)
+            c[0x44], c[0x45], c[0x4D] = crc & 0xFF, crc >> 8, 0x01
         if cd_disc:
             crc = cd_crc(cd_disc[0])
             c[0x46] = 0x01
@@ -135,6 +140,8 @@ def main(argv=None):
     ap.add_argument("--cd-disc", help="BIOS Setup's CD-ROM disc NAME,SECTORS set in CMOS (simulations)")
     ap.add_argument("--boot-cd-first", action="store_true",
                     help="BIOS Setup's boot order 'CD-ROM, Hard disk' set in CMOS (simulations)")
+    ap.add_argument("--fd-disk", help="BIOS Setup's floppy disk NAME set in CMOS (simulations)")
+    ap.add_argument("--boot-order", type=int, default=0, choices=range(6), help="BIOS Setup's boot order (simulations)")
     a = ap.parse_args(argv)
     cd_disc = None
     if a.cd_disc:
@@ -150,7 +157,8 @@ def main(argv=None):
 
     entries = []
     for i, v in enumerate(cmos_image(a.date, hd=hd, quick=a.quick_boot, hd_bits=a.hd_size_bitstream,
-                                         cd_off=a.cd_off, cd_disc=cd_disc, cd_first=a.boot_cd_first)):
+                                         cd_off=a.cd_off, cd_disc=cd_disc, cd_first=a.boot_cd_first,
+                                         fd_disk=a.fd_disk, order=a.boot_order)):
         entries.append((DEV_RTC, i, v))
     if hd:
         cyl, heads, spt = hd

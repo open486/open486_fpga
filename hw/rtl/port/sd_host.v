@@ -11,7 +11,8 @@
 // past rd_limit (an absolute card block: the IDE side's buffer room and the end of the disk). A bad block is
 // read again (CMD12, CMD18 at that block) up to 3 times; after that rd_done with rd_ok = 0 and the stream closes.
 // Write stream: when wr_avail, a block is sent from wr_ra / wr_rd (1-clock read latency), then wr_done / wr_ok
-// after the card's CRC status and busy; failures are retried the same way. Every wait has a timeout.
+// after the card's CRC status and busy; failures are retried the same way. Before a block's last try the card is
+// initialised again (CMD0 ...). Every wait has a timeout.
 // Init reads the CSD (CMD9, between CMD3 and CMD7) for the card's size: csd_ok (answered, CRC good), card_ccs (1:
 // CSD version 2, C_SIZE = csd[22:1], (C_SIZE + 1) * 1024 blocks; 0: version 1, C_SIZE = csd[26:15], C_SIZE_MULT =
 // csd[2:0], READ_BL_LEN = 8 + csd[28:27], (C_SIZE + 1) << (C_SIZE_MULT + READ_BL_LEN - 7) blocks). csd = CSD bits
@@ -91,6 +92,8 @@ reg  [11:0] polls;
 reg  [6:0]  pwr;
 reg  [31:0] lba;                                 // read: the block arriving; write: the block being sent
 reg  [1:0]  tries;
+reg         recov, rec_wr;                       // before a block's last try the card is started again (CMD0 ...): it may have
+                                                 // stopped sending; rec_wr: for a write. Then on with that try
 reg         fail_after;                          // M_RDSTOP / M_WRSTOP: give up (report) instead of retrying
 
 // ---------------------------------------------------------------- SD clock
@@ -120,14 +123,6 @@ localparam [9:0] TK_RD   = TO_RD[24:16] + 10'd1;  // read data start, busy: in t
 localparam [9:0] TK_BUSY = TO_BUSY[25:16] + 10'd1;   // (10 bits: 75 MHz)
 
 // ---------------------------------------------------------------- CRCs
-function [6:0] crc7(input [39:0] d);
-    integer k; reg [6:0] c; reg fb;
-    begin
-        c = 7'd0;
-        for (k = 39; k >= 0; k = k - 1) begin fb = d[k] ^ c[6]; c = { c[5:0], 1'b0 } ^ (fb ? 7'h09 : 7'h00); end
-        crc7 = c;
-    end
-endfunction
 function [6:0] crc7s(input [6:0] c, input b);       // one bit (R2: the CID / CSD as it arrives)
     crc7s = { c[5:0], 1'b0 } ^ ((b ^ c[6]) ? 7'h09 : 7'h00);
 endfunction
@@ -152,13 +147,17 @@ reg  [7:0]   c_n;
 reg  [7:0]   c_to;                              // samples (response wait)
 reg  [9:0]   c_tk;                              // ticks (busy)
 wire [39:0]  c_head = { 2'b01, c_idx, c_arg };
+wire [6:0]   c_c7n = crc7s((c_n == 8'd48) ? 7'd0 : c_c7, c_sh[47]);
 always @(posedge clk) begin
     c_fin <= 1'b0;
     if (!rst_n) begin cs <= C_IDLE; cmd_oe <= 1'b0; cmd_o <= 1'b1; c_err <= 1'b0; end
     else case (cs)
-    C_IDLE: if (c_go) begin c_sh <= { c_head, crc7(c_head), 1'b1 }; c_n <= 8'd48; c_err <= 1'b0; cs <= C_TX; end
+    C_IDLE: if (c_go) begin c_sh <= { c_head, 8'hFF }; c_n <= 8'd48; c_err <= 1'b0; cs <= C_TX; end
     C_TX: if (fall) begin
-        if (c_n != 8'd0) begin cmd_oe <= 1'b1; cmd_o <= c_sh[47]; c_sh <= { c_sh[46:0], 1'b1 }; c_n <= c_n - 8'd1; end
+        if (c_n != 8'd0) begin cmd_oe <= 1'b1; cmd_o <= c_sh[47]; c_n <= c_n - 8'd1;
+            // (the CRC7 a bit at a time; after the 40th bit it is the next to go)
+            c_c7 <= c_c7n; c_sh <= (c_n == 8'd9) ? { c_c7n, 41'h1FFFFFFFFFF } : { c_sh[46:0], 1'b1 };
+        end
         else begin
             cmd_oe <= 1'b0; cmd_o <= 1'b1; c_to <= 8'd0;
             if (c_rt == 2'd0) begin c_n <= 8'd8; cs <= C_GAP; end
@@ -173,12 +172,12 @@ always @(posedge clk) begin
     C_RX: if (samp) begin
         c_rsp <= { c_rsp[46:0], cin };
         c_n <= c_n - 8'd1;
-        if (c_n != 8'd1) c_c7 <= crc7s((c_n == 8'd128) ? 7'd0 : c_c7, cin);     // (bit c_n - 1 arrives)
+        if (c_n != 8'd1) c_c7 <= crc7s((c_n == ((c_rt == 2'd2) ? 8'd128 : 8'd47)) ? 7'd0 : c_c7, cin);     // (bit c_n - 1 arrives; the start bit is 0)
         if (c_rt == 2'd2 && c_n == 8'd47) csd <= { c_rsp[34:33], c_rsp[26:0] };  // c_rsp[i] = bit 47 + i
         if (c_n == 8'd1) begin cs <= C_BUSY; c_to <= 8'd0; c_tk <= 10'd0; end
     end
     C_BUSY: begin                                // the response is complete in c_rsp
-        if (c_to == 8'd0 && c_crc && ((c_rt == 2'd2 ? c_c7 != 7'd0 : c_rsp[7:1] != crc7(c_rsp[47:8])) || c_rsp[0] != 1'b1))
+        if (c_to == 8'd0 && c_crc && (c_c7 != 7'd0 || c_rsp[0] != 1'b1))
             c_err <= 1'b1;
         if (tk) c_tk <= c_tk + 10'd1;
         if (!c_bsy) begin c_n <= 8'd8; cs <= C_GAP; end
@@ -203,18 +202,18 @@ reg  [2:0]  rs;
 reg  [10:0] r_n;
 reg  [31:0] r_sh;
 reg  [15:0] r_c0, r_c1, r_c2, r_c3;
-reg  [9:0]  r_to;                                // ticks waiting for a block's start bit (while the clock runs)
+reg  [10:0] r_to;                                // ticks waiting for a block's start bit (while the clock runs)
 reg         r_end, r_good, r_tmo;                // pulses: block end (r_good: CRC + end bit), start timeout
 wire        rx_ending = samp && rs == R_END;
 always @(posedge clk) begin
     rd_we <= 1'b0; r_end <= 1'b0; r_tmo <= 1'b0;
-    if (!rst_n || !rx_arm) begin rs <= R_WAIT; r_to <= 10'd0; end
+    if (!rst_n || !rx_arm) begin rs <= R_WAIT; r_to <= 11'd0; end
     else case (rs)
     R_WAIT: begin
-        if (run && tk) r_to <= r_to + 10'd1;
+        if (run && tk) r_to <= r_to + 11'd1;
         if (samp && din == 4'h0) begin
             rs <= R_DATA; r_n <= 11'd0; r_c0 <= 16'd0; r_c1 <= 16'd0; r_c2 <= 16'd0; r_c3 <= 16'd0;
-        end else if (r_to >= TK_RD) begin r_tmo <= 1'b1; r_to <= 10'd0; end
+        end else if (r_to >= (tries == 2'd3 ? { TK_RD[8:0], 2'b00 } : { 1'b0, TK_RD })) begin r_tmo <= 1'b1; r_to <= 11'd0; end   // (a block's last try: 4 times as long)
     end
     R_DATA, R_CRC: if (samp) begin
         r_c0 <= crc16(r_c0, din[0]); r_c1 <= crc16(r_c1, din[1]); r_c2 <= crc16(r_c2, din[2]); r_c3 <= crc16(r_c3, din[3]);
@@ -231,14 +230,21 @@ always @(posedge clk) begin
     R_END: if (samp) begin
         r_end  <= 1'b1;
         r_good <= din == 4'hF && r_c0 == 16'd0 && r_c1 == 16'd0 && r_c2 == 16'd0 && r_c3 == 16'd0;
-        rs <= R_WAIT; r_to <= 10'd0;
+        rs <= R_WAIT; r_to <= 11'd0;
     end
     default: rs <= R_WAIT;
     endcase
 end
 // stop the clock between blocks when the IDE side has no room (decided on the block's last sample, before the
 // next rising edge; the card cannot start another block without clocks)
-wire [31:0] rx_next = (rx_ending || r_end) ? lba + 32'd1 : lba;     // (lba counts up at r_end)
+// (sys100 R2) lba + 1 in a register: a 32-bit carry was in front of the read limit's compare (-0.53 at 100 MHz). lba stands
+// still for a whole block, so it has settled long before a block ends.
+reg  [31:0] lba_1;
+always @(posedge clk) lba_1 <= lba + 32'd1;
+// synthesis translate_off
+always @(posedge clk) if (rst_n && (rx_ending || r_end) && lba_1 !== lba + 32'd1) $display("[sd] ERROR %0t next block %h %h", $time, lba_1, lba);
+// synthesis translate_on
+wire [31:0] rx_next = (rx_ending || r_end) ? lba_1 : lba;     // (lba counts up at r_end)
 assign park = m == M_RDRUN && cs == C_IDLE && (rs == R_WAIT || rx_ending) && !(rx_next < rd_limit);
 // (no block arriving or just ended: its rd_done is out, a stop loses nothing)
 assign rd_parked = park && rs == R_WAIT && !rx_ending && !r_end;
@@ -303,11 +309,24 @@ end
 
 // ---------------------------------------------------------------- main FSM
 wire [31:0] addr = ccs ? lba : { lba[22:0], 9'd0 };
-wire        r1_ok = c_rsp[45:40] == c_idx && c_rsp[39:27] == 13'd0 && c_rsp[24:21] == 4'd0;
+// (status bits 23 and 22, COM_CRC_ERROR and ILLEGAL_COMMAND, are about the command before - the CMD12 of a read the card had
+// already ended, say - not about this one: a card does not answer a command it could not read)
+wire        r1_ok = c_rsp[45:40] == c_idx && c_rsp[39:32] == 8'd0 && c_rsp[29:27] == 3'd0 && c_rsp[24:21] == 4'd0;
 
-assign ready   = (m == M_IDLE || m == M_FAIL || m == M_RDRUN || m == M_WRIDLE) && !issued && cs == C_IDLE;
-assign rd_open = m == M_RDCMD || m == M_RDRUN || m == M_RDSTOP;
-assign wr_open = m == M_WRCMD || m == M_WRIDLE || m == M_WRBLK || m == M_WRSTOP;
+// why the last block failed for good, for a register read over JTAG (docs/FLOPPY.md "A block the card does not send")
+(* DONT_TOUCH = "TRUE" *) reg [31:0] why_lba, why_r1;
+(* DONT_TOUCH = "TRUE" *) reg [3:0]  why;         // { set, no answer / bad CRC7, error status, no data (else: bad CRC16) }
+always @(posedge clk)
+    if (!rst_n) why <= 4'd0;
+    else if (tries == 2'd3 && m == M_RDCMD && issued && c_fin && (c_err || !r1_ok)) begin
+        why <= { 1'b1, c_err, !c_err, 1'b0 }; why_lba <= lba; why_r1 <= c_rsp[39:8];
+    end else if (tries == 2'd3 && m == M_RDRUN && (r_tmo || (r_end && !r_good))) begin
+        why <= { 3'b100, r_tmo }; why_lba <= lba; why_r1 <= c_rsp[39:8];
+    end
+
+assign ready   = (m == M_IDLE || m == M_FAIL || m == M_RDRUN || m == M_WRIDLE) && !recov && !issued && cs == C_IDLE;
+assign rd_open = m == M_RDCMD || m == M_RDRUN || m == M_RDSTOP || (recov && !rec_wr);
+assign wr_open = m == M_WRCMD || m == M_WRIDLE || m == M_WRBLK || m == M_WRSTOP || (recov && rec_wr);
 
 task cmd(input [5:0] i, input [31:0] a, input [1:0] rt, input chk, input bsy);
     begin c_go <= 1'b1; c_idx <= i; c_arg <= a; c_rt <= rt; c_crc <= chk; c_bsy <= bsy; issued <= 1'b1; end
@@ -319,9 +338,9 @@ always @(posedge clk) begin
     c_go <= 1'b0; tx_go <= 1'b0; init_done <= 1'b0; rd_done <= 1'b0; wr_done <= 1'b0;
     if (!rst_n) begin
         m <= M_PWR; pwr <= 7'd0; issued <= 1'b0; card_ok <= 1'b0; rx_arm <= 1'b0; stat_retries <= 16'd0;
-        ccs <= 1'b0; v2 <= 1'b0; rca <= 16'd0; csd_ok <= 1'b0;
+        recov <= 1'b0; rec_wr <= 1'b0; ccs <= 1'b0; v2 <= 1'b0; rca <= 16'd0; csd_ok <= 1'b0;
     end else case (m)
-    M_PWR: if (fall) begin pwr <= pwr + 7'd1; if (pwr == PWR_CLKS) begin m <= M_CMD0; card_ok <= 1'b0; end end
+    M_PWR: if (fall) begin pwr <= pwr + 7'd1; if (pwr == PWR_CLKS) begin m <= M_CMD0; if (!recov) card_ok <= 1'b0; end end
     M_CMD0: if (!issued) cmd(6'd0, 32'd0, 2'd0, 1'b0, 1'b0);
             else if (c_fin) begin issued <= 1'b0; m <= M_CMD8; end
     M_CMD8: if (!issued) cmd(6'd8, 32'h000001AA, 2'd1, 1'b1, 1'b0);
@@ -351,15 +370,20 @@ always @(posedge clk) begin
     M_B55:  if (!issued) cmd(6'd55, { rca, 16'd0 }, 2'd1, 1'b1, 1'b0);
             else if (c_fin) begin issued <= 1'b0; m <= c_err ? M_FAIL : M_ACMD6; end
     M_ACMD6: if (!issued) cmd(6'd6, 32'd2, 2'd1, 1'b1, 1'b0);
-            else if (c_fin) begin issued <= 1'b0; m <= (c_err || !r1_ok) ? M_FAIL : ccs ? M_IDLE : M_CMD16;
-                                  if (!c_err && r1_ok && ccs) begin card_ok <= 1'b1; init_done <= 1'b1; end end
+            else if (c_fin) begin issued <= 1'b0; m <= (c_err || !r1_ok) ? M_FAIL : !ccs ? M_CMD16 : recov ? (rec_wr ? M_WRCMD : M_RDCMD) : M_IDLE;
+                                  if (!c_err && r1_ok && ccs) begin card_ok <= 1'b1; init_done <= !recov; recov <= 1'b0; end end
     M_CMD16: if (!issued) cmd(6'd16, 32'd512, 2'd1, 1'b1, 1'b0);
             else if (c_fin) begin
-                issued <= 1'b0; init_done <= 1'b1;
-                if (c_err || !r1_ok) m <= M_FAIL; else begin card_ok <= 1'b1; m <= M_IDLE; end
+                issued <= 1'b0; init_done <= !recov;
+                if (c_err || !r1_ok) m <= M_FAIL;
+                else begin card_ok <= 1'b1; recov <= 1'b0; m <= recov ? (rec_wr ? M_WRCMD : M_RDCMD) : M_IDLE; end
             end
     M_FAIL, M_IDLE: begin
-        if (m == M_FAIL && !issued) begin init_done <= 1'b1; card_ok <= 1'b0; m <= M_IDLE; end
+        if (m == M_FAIL && recov) begin                          // (the card did not come back: the block failed)
+            if (rec_wr) begin wr_done <= 1'b1; wr_ok <= 1'b0; end else begin rd_done <= 1'b1; rd_ok <= 1'b0; end
+            recov <= 1'b0; m <= M_IDLE;
+        end
+        else if (m == M_FAIL && !issued) begin init_done <= 1'b1; card_ok <= 1'b0; m <= M_IDLE; end
         else if (req_init) begin m <= M_PWR; pwr <= 7'd0; card_ok <= 1'b0; csd_ok <= 1'b0; end
         else if (req_rd && card_ok) begin lba <= req_lba; tries <= 2'd0; m <= M_RDCMD; end
         else if (req_wr && card_ok) begin lba <= req_lba; tries <= 2'd0; m <= M_WRCMD; end
@@ -389,7 +413,8 @@ always @(posedge clk) begin
                 else begin wr_done <= 1'b1; wr_ok <= 1'b0; end
             end else begin
                 tries <= tries + 2'd1; stat_retries <= stat_retries + 16'd1;
-                m <= (m == M_RDSTOP) ? M_RDCMD : M_WRCMD;
+                if (tries == 2'd2) begin recov <= 1'b1; rec_wr <= m == M_WRSTOP; pwr <= 7'd0; m <= M_PWR; end
+                else m <= (m == M_RDSTOP) ? M_RDCMD : M_WRCMD;
             end
         end
     // ---- write stream

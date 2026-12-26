@@ -271,7 +271,12 @@ wire [7:0]  c_int_vec;
 wire        c_rst_n;
 // I/O on clk_cpu: the PIC (20h-23h, A0h-A3h dwords) and the blitter (2A0h-2BFh); everything else through c3_cross
 wire        l_blt;                              // the blitter's port decode (blt2d's sel)
+`include "c3_sysclk.vh"                        // SYS1CLK (also below)
+`ifdef SYS1CLK
+wire        l_pic = 1'b0;                       // (one clock: the PIC is in pc_peripherals)
+`else
 wire        l_pic = c_io_address == 16'h0020 || c_io_address == 16'h00A0;
+`endif
 wire        l_sel = l_pic || l_blt;
 wire        x_io_waitrequest, x_io_readdatavalid;
 wire [31:0] x_io_readdata;
@@ -291,6 +296,9 @@ assign c_io_readdata      = lio_readdatavalid ? lio_readdata : bio_readdatavalid
 `endif
 wire        c_shutdown, c_fpu_irq13, c_if, c_user, c_pg;
 wire [31:0] c_linear_ip, c_ss_base, c_cr3;
+`ifdef PROFILE_WHY
+wire [4:0]  c_why;
+`endif
 wire [255:0] c_regs;
 wire [15:0] c_cs;
 wire [2559:0] c_extra;                          // (DEBUG_SNAP: c3_dbg's record, clk_cpu; else 0)
@@ -299,6 +307,11 @@ reg  [63:0]  dbg_cfg;                           // (c3_dbg's run-time freeze rul
 wire [10:0]  snap_tr_ra, snap_tr_wp;
 wire [107:0] snap_tr_q;
 `endif
+wire         ln_v, ln_own;                       // (line) the L2 / DDR3 line of a 4-dword read, all at once (ddr3_bridge -> c3_mem)
+wire [127:0] ln_d;
+reg          sn_v;                              // (snoop) a DMA write went to memory (below)
+reg  [31:0]  sn_a;
+wire         sn_busy;
 cpu_core3 cpu (          // the 8-stage core: hw/rtl/cpu/core3/ (docs/CORE3_PIPELINE.md), same ports and hooks as core 2
     .clk                    (clk_cpu),
     .clk_fpu                (clk_fpu),          // (step 5) the x87 FPU's domain (c3_fpu's async FIFOs to clk_cpu)
@@ -308,6 +321,9 @@ cpu_core3 cpu (          // the 8-stage core: hw/rtl/cpu/core3/ (docs/CORE3_PIPE
     .interrupt_done         (c_int_done),
     .shutdown               (c_shutdown),
     .fpu_irq13              (c_fpu_irq13),
+`ifdef PROFILE_WHY
+    .dbg_why                (c_why),            // (PROFILE_WHY: SYS1CLK - clk is clk_cpu, no crossing)
+`endif
     .dbg_linear_ip          (c_linear_ip),
     .dbg_user               (c_user),
     .dbg_regs               (c_regs),
@@ -326,6 +342,13 @@ cpu_core3 cpu (          // the 8-stage core: hw/rtl/cpu/core3/ (docs/CORE3_PIPE
     .avm_waitrequest        (avm_waitrequest),
     .avm_readdatavalid      (avm_readdatavalid),
     .avm_readdata           (avm_readdata),
+    // whole-line reads off (23 Dec 2026): builds with them showed blue screens / misread files at start-up on the board,
+    // cause not found (KNOWN_ISSUES.md). On: (ln_v && ln_own)
+    .avm_line_v             (1'b0),
+    .avm_line               (ln_d),
+    .snp_v                  (sn_v),
+    .snp_a                  (sn_a),
+    .snp_busy               (sn_busy),
     .avalon_io_address      (c_io_address),
     .avalon_io_byteenable   (c_io_byteenable),
     .avalon_io_read         (c_io_read),
@@ -383,6 +406,15 @@ c3_cross xcross (
 );
 `endif
 
+wire [15:0] pp_irq_lines;
+wire        pp_int_do;
+wire [7:0]  pp_int_vec;
+wire [47:0] cpic_state;
+`ifdef SYS1CLK
+// one clock: pc_peripherals' own PIC pair, its ports behind the one I/O adapter
+assign lio_waitrequest = 1'b0; assign lio_readdatavalid = 1'b0; assign lio_readdata = 32'd0;
+assign c_int_do = pp_int_do; assign c_int_vec = pp_int_vec; assign cpic_state = 48'd0;
+`else
 // ---- the PIC on clk_cpu: the CPU's interrupt handshake directly (as core 2's), its ports through an io8_adapter
 wire [15:0] lp_address;
 wire        lp_read, lp_write;
@@ -401,7 +433,6 @@ io8_adapter lio (
 );
 // the device IRQ lines (clk, pc_peripherals: levels, held until serviced - the narrowest is the PIT's output, low
 // for one 1.19 MHz tick) through 2-flop synchronizers; IRQ 13 (the x87, FERR#) is on clk_cpu already
-wire [15:0] pp_irq_lines;
 // (some lines are combinational on clk - isr & imr, irq8 | irq16 -: one clk register first, so a glitch can not
 // reach the synchronizer and look like an edge to the PIC)
 `ifdef SYS1CLK
@@ -412,7 +443,6 @@ always @(posedge clk) irq_lines_q <= pp_irq_lines;
 (* ASYNC_REG = "TRUE" *) reg [15:0] x_irq1, x_irq2;
 always @(posedge clk_cpu) begin x_irq1 <= irq_lines_q; x_irq2 <= x_irq1; end
 `endif
-wire [47:0] cpic_state;
 pic_pair cpic (
     .clk(clk_cpu), .rst_n(rst_n_c),             // (system reset, as pc_peripherals' PIC: a CPU-only reset keeps it)
     .m_a0(lp_address[0]), .m_wr(lp_write && lp_m), .m_rd(lp_rd && lp_m),
@@ -422,6 +452,7 @@ pic_pair cpic (
     .interrupt_do(c_int_do), .interrupt_vector(c_int_vec), .interrupt_done(c_int_done),
     .dbg_state(cpic_state)
 );
+`endif
 // the handshake seen from clk (debug monitor: interrupt count / last vector; IRQ_DBG): a toggle per acknowledge, the
 // vector sampled (stable from the acknowledge until the next request)
 reg         ack_t;
@@ -883,11 +914,31 @@ wire [31:0] pd_address, pd_writedata;
 wire [3:0]  pd_byteenable;
 wire [2:0]  pd_burstcount;
 wire        pd_read, pd_write, pd_waitrequest, pd_readdatavalid;
+// (snoop) each DMA write, once the memory side has taken it, is shown to the CPU's caches (c3_mem: they drop the line);
+// the next write waits until that is done. (The blitter writes video memory only, which is never cached.)
+wire        dx_wr_go = dx_write && !sn_v && !sn_busy;
+wire        dx_wq;
+assign      dx_waitrequest = dx_wq || (dx_write && (sn_v || sn_busy));
+`ifdef C3_SNP_STRESS
+// (sim only) lines dropped at random, near where the CPU works: it must not change what any program does
+reg [31:0] sn_r = 32'h1234567;
+always @(posedge clk_cpu or negedge c_rst_n)
+    if (!c_rst_n) sn_v <= 1'b0;
+    else begin
+        sn_r <= { sn_r[30:0], sn_r[31] ^ sn_r[21] ^ sn_r[1] ^ sn_r[0] };
+        sn_v <= !sn_v && !sn_busy && sn_r[3:0] == 4'd0;
+        if (avm_read || avm_write) sn_a <= avm_address ^ { 24'd0, sn_r[9:8], 6'd0 };
+    end
+`else
+always @(posedge clk_cpu or negedge c_rst_n)
+    if (!c_rst_n) sn_v <= 1'b0; else sn_v <= dx_wr_go && !dx_wq;
+always @(posedge clk_cpu) if (dx_wr_go && !dx_wq) sn_a <= dx_address;
+`endif
 avm_dma_arb parb (
     .clk(clk_cpu), .rst_n(c_rst_n),
     .cpu_address(dx_address), .cpu_byteenable(dx_byteenable), .cpu_burstcount(dx_burstcount),
-    .cpu_read(dx_read), .cpu_write(dx_write), .cpu_writedata(dx_writedata),
-    .cpu_waitrequest(dx_waitrequest), .cpu_readdatavalid(dx_readdatavalid), .cpu_readdata(),
+    .cpu_read(dx_read), .cpu_write(dx_wr_go), .cpu_writedata(dx_writedata),
+    .cpu_waitrequest(dx_wq), .cpu_readdatavalid(dx_readdatavalid), .cpu_readdata(),
     .dma_address(32'd0), .dma_read(1'b0), .dma_write(1'b0), .dma_writedata(8'd0), .dma_waitrequest(),
     .dma_readdatavalid(), .dma_readdata(),
     .dw_address(32'd0), .dw_read(1'b0), .dw_write(1'b0), .dw_writedata(16'd0),
@@ -1010,7 +1061,7 @@ vga_mem_mux vmux (
     .a_address(sa_address), .a_byteenable(sa_byteenable), .a_burstcount(sa_burstcount), .a_read(sa_read),
     .a_write(sa_write), .a_writedata(sa_writedata), .a_waitrequest(sa_waitrequest), .a_readdatavalid(sd_readdatavalid),
     .b_address(gx_address), .b_byteenable(gx_byteenable), .b_burstcount(gx_burstcount), .b_read(gx_read),
-    .b_write(gx_write), .b_writedata(gx_writedata), .b_waitrequest(gx_waitrequest), .b_readdatavalid(gx_readdatavalid),
+    .b_write(gx_write), .b_writedata(gx_writedata), .b_waitrequest(gx_waitrequest), .b_readdatavalid(gx_readdatavalid), .a_own(ln_own),
     .s_address(m_address), .s_byteenable(m_byteenable), .s_burstcount(m_burstcount), .s_read(m_read),
     .s_write(m_write), .s_writedata(m_writedata), .s_waitrequest(mem_waitrequest_i), .s_readdatavalid(ddr_readdatavalid)
 );
@@ -1107,6 +1158,8 @@ ddr3_bridge #(.APP_ADDR_WIDTH(APP_ADDR_WIDTH), .L2(L2_ON), .L2_IDX_BITS(L2_IB)) 
     .waitrequest      (mem_waitrequest_i),
     .readdatavalid    (ddr_readdatavalid),
     .readdata         (sd_readdata),
+    .line_v           (ln_v),
+    .line_d           (ln_d),
 
     .ui_clk           (ui_clk),
     .ui_rst           (ui_rst),
@@ -1144,12 +1197,18 @@ wire sel_exit    = (io_address == 16'h888C);
 wire sel_hdcfg   = (io_address[15:4] == 12'h889);   // 0x8890 / 0x8894, the CD port 0x8898 / 0x889C (part of sel_local)
 wire sel_hdd     = (io_address == 16'h01F0 || io_address == 16'h01F4);
 wire sel_ide3f6  = (io_address == 16'h03F4 && io_byteenable == 4'b0100);
+// the floppy controller (fdc.v, define FDC): 3F0h-3F5h and 3F7h, a byte at a time (3F6h stays the disk's)
+`ifdef FDC
+wire sel_fdc     = (io_address == 16'h03F0) || (io_address == 16'h03F4 && io_byteenable != 4'b0100);
+`else
+wire sel_fdc     = 1'b0;
+`endif
 wire sel_asvga;                                 // 0x1CE/0x1CF: ASVGA registers
 wire sel_net;                                   // 0x300-0x31F: NE2000 (ne2000.v)
 wire sel_sb;                                    // 0x220-0x22F: Sound Blaster 16 (sb16.v)
 wire sel_blt;                                   // 0x2A0-0x2BF: 2D blitter (blt2d.v)
 wire sel_gp;                                    // 0x201: game port (gameport.v: a USB gamepad on either port); 0x204-0x207 USB diagnostics
-wire sel_local   = !sel_vga && !sel_pc && !sel_hdd && !sel_ide3f6 && !sel_asvga && !sel_net && !sel_sb && !sel_blt && !sel_gp;  // console, exit, all-ones default
+wire sel_local   = !sel_vga && !sel_pc && !sel_hdd && !sel_ide3f6 && !sel_asvga && !sel_net && !sel_sb && !sel_blt && !sel_gp && !sel_fdc;  // console, exit, all-ones default
 
 wire        vio_waitrequest, vio_readdatavalid;
 wire [31:0] vio_readdata;
@@ -1174,12 +1233,15 @@ reg  local_readdatavalid;
 assign io_waitrequest   = sel_vga    ? vio_waitrequest  :
                           sel_pc     ? pio_waitrequest  :
                           sel_hdd    ? hio_waitrequest  :
+                          sel_fdc    ? fio_waitrequest :
                           sel_ide3f6 ? h3f6_waitrequest : ((io_write && sel_console && !uart_ready) || dbg_stall);
 // Only one I/O access is in flight at a time, so the valids can simply be OR-ed.
 reg         dio_readdatavalid;
 reg  [31:0] dio_readdata;
 wire        nio_readdatavalid, sio_readdatavalid, gio_readdatavalid;
 wire [31:0] nio_readdata, sio_readdata, gio_readdata;
+wire        fio_waitrequest, fio_readdatavalid;
+wire [31:0] fio_readdata;
 `ifdef CORE3
 assign      sel_blt = 1'b0;                     // (core 3: the blitter is on clk_cpu, its ports never come here)
 wire        bio_rdv_s = 1'b0;
@@ -1193,13 +1255,14 @@ wire [31:0] bio_rd_s  = bio_readdata;
 wire [15:0] nv_rdata;
 wire [31:0] hdcfg_rd;                           // ide_sd's ports: all ones unless 0x8890-0x889C was read
 assign io_readdatavalid = vio_readdatavalid | pio_readdatavalid | hio_readdatavalid | h3f6_readdatavalid |
-                          dio_readdatavalid | local_readdatavalid | nio_readdatavalid | sio_readdatavalid | bio_rdv_s | gio_readdatavalid;
+                          dio_readdatavalid | local_readdatavalid | nio_readdatavalid | sio_readdatavalid | bio_rdv_s | gio_readdatavalid | fio_readdatavalid;
 assign io_readdata      = nio_readdatavalid  ? nio_readdata  :
                           sio_readdatavalid  ? sio_readdata  :
                           gio_readdatavalid  ? gio_readdata  :
                           vio_readdatavalid  ? vio_rd        :
                           pio_readdatavalid  ? pio_readdata  :
                           hio_readdatavalid  ? hio_readdata  :
+                          fio_readdatavalid  ? fio_readdata  :
                           h3f6_readdatavalid ? h3f6_readdata :
                           dio_readdatavalid  ? dio_readdata  :
                           bio_rdv_s          ? bio_rd_s      : { nv_rdata, 16'hFFFF } & hdcfg_rd;
@@ -1208,7 +1271,9 @@ assign io_readdata      = nio_readdatavalid  ? nio_readdata  :
 wire        mn_open, mn_close, mn_kev, mn_ld, mn_none, mn_ok, mn_present, mn_nv_req, mn_show, mn_cb_we;
 wire [8:0]  mn_kcode, mn_cb_d;
 wire [9:0]  mn_cb_a;
-wire [11:0] mn_ta;
+wire [12:0] mn_ta;
+wire        mn_fd, mf_ok, mf_present;            // (FLOPPY: the floppy drive's image, docs/FLOPPY.md)
+wire [7:0]  mf_cur;
 wire [31:0] mn_tq, mn_nv_size;
 wire [7:0]  mn_idx, mn_cur, mn_nv_flags;
 wire [15:0] mn_nv_ncrc;
@@ -1220,7 +1285,7 @@ flash_nv #(.POLL(BOOT_FLASH)) nvflash (
     .io_address(io_address), .io_byteenable(io_byteenable), .io_read(io_read), .io_write(io_write),
     .io_writedata(io_writedata), .rdata(nv_rdata),
     .idle_ok(nv_idle_ok), .enable(bl_done),
-    .hw_req(mn_nv_req), .hw_flags(mn_nv_flags), .hw_ncrc(mn_nv_ncrc), .hw_size(mn_nv_size),
+    .hw_req(mn_nv_req), .hw_fd(mn_fd), .hw_flags(mn_nv_flags), .hw_ncrc(mn_nv_ncrc), .hw_size(mn_nv_size),
     .spi_cs_n(nv_cs_n), .spi_sck(nv_sck), .spi_mosi(nv_mosi), .spi_miso(spi_miso)
 );
 
@@ -1250,6 +1315,7 @@ wire       sb_irq, sb_dma_req, sb_dma_ack, sb_dma16_req, sb_dma16_ack;
 wire [7:0] sb_dma_readdata, sb_dma_writedata;
 wire [15:0] sb_dma16_readdata, sb_dma16_writedata;
 wire [15:0] cd_aud_l, cd_aud_r;                 // CD audio: ide_sd -> sb16
+`ifndef NO_SB16
 sb16 #(.BASE(16'h0220), .CLK_HZ(CLK_HZ)) sb (
     .clk(clk), .rst_n(rst_n),
     .io_address(io_address), .io_byteenable(io_byteenable), .io_read(io_read), .io_write(io_write),
@@ -1260,6 +1326,23 @@ sb16 #(.BASE(16'h0220), .CLK_HZ(CLK_HZ)) sb (
     .audio_l(audio_l), .audio_r(audio_r), .pcm_l(audio_pcm_l), .pcm_r(audio_pcm_r), .cd_l(cd_aud_l), .cd_r(cd_aud_r),
     .test_tone(sb_test_tone), .led_active(sb_led_active), .led_signal(sb_led_signal)
 );
+`else
+// NO_SB16 (100 MHz timing work: room): no Sound Blaster / OPL3; the ports read as empty, the audio pins are quiet
+assign sel_sb = 1'b0;
+assign sio_readdatavalid = 1'b0;
+assign sio_readdata = 32'hFFFF_FFFF;
+assign sb_irq = 1'b0;
+assign sb_dma_req = 1'b0;
+assign sb_dma16_req = 1'b0;
+assign sb_dma_writedata = 8'hFF;
+assign sb_dma16_writedata = 16'hFFFF;
+assign audio_l = 1'b0;
+assign audio_r = 1'b0;
+assign audio_pcm_l = 16'd0;
+assign audio_pcm_r = 16'd0;
+assign sb_led_active = 1'b0;
+assign sb_led_signal = 1'b0;
+`endif
 
 // ---------------------------------------------------------------- ASVGA (SVGA modes)
 wire [31:0] asvga_rd;
@@ -1488,9 +1571,13 @@ wire [71:0] pic_dbg_m = pic_dbg;
 assign snap_pic = { irq_do, 1'b0, 6'd0, irq_vector, 16'd0, 8'd0, pic_dbg_m[47:24], 8'd0, pic_dbg_m[71:48] };
 `endif
 `endif
+`ifndef CORE3
 wire        pp_int_do;
 wire [7:0]  pp_int_vec;
-`ifdef CORE3
+`endif
+`ifdef SYS1CLK
+localparam PP_PIC = 1;
+`elsif CORE3
 localparam PP_PIC = 0;                          // the PIC is on clk_cpu (above)
 `else
 localparam PP_PIC = 1;
@@ -1531,6 +1618,7 @@ pc_peripherals #(.CLK_HZ(CLK_HZ), .PIC(PP_PIC)) periph (
     .dma_avm_waitrequest   (dma_avm_waitrequest),
     .dma_avm_readdatavalid (dma_avm_readdatavalid),
     .dma_avm_readdata      (dma_avm_readdata),
+    .fd_dma_req(fd_dma_req), .fd_dma_ack(fd_dma_ack), .fd_dma_tc(fd_dma_tc), .fd_dma_writedata(fd_dma_wd), .irq_fdc(fdc_irq),
     .sb_dma_req            (sb_dma_req),
     .sb_dma_ack            (sb_dma_ack),
     .sb_dma_readdata       (sb_dma_readdata),
@@ -1615,13 +1703,58 @@ ide_sd #(.CLK_HZ(CLK_HZ), .CD_DISCS(CD_DISCS)) hdd_inst (
     .cp_a3                  (io_address[3]),
     .cp_wd                  (io_writedata),
     .cp_rd                  (hdcfg_rd),
-    .mn_ta                  (mn_ta), .mn_tq(mn_tq), .mn_ld(mn_ld), .mn_none(mn_none), .mn_idx(mn_idx),
+    .fx_ins(fx_ins), .fx_go(fx_go), .fx_dir(fx_dir), .fx_lba(fx_lba), .fx_done(fx_done), .fx_err(fx_err),
+    .fx_use(fx_use), .fx_we(fx_we), .fx_a(fx_a), .fx_wd(fx_wd), .fx_q(fx_q),
+    .mn_ta                  (fx_tb ? (CD_DISCS * 32) | { 3'd0, fx_ta } : mn_ta), .mn_tq(mn_tq), .mn_ld(mn_ld), .mn_none(mn_none), .mn_idx(mn_idx),
     .mn_ok                  (mn_ok), .mn_present(mn_present), .mn_cur(mn_cur),
+    .mn_fd                  (mn_fd), .mf_ok(mf_ok), .mf_present(mf_present), .mf_cur(mf_cur),
     .stat_retries           (ide_retries), .stat_slow(ide_slow),
     .sd_clk                 (sd_clk),
     .sd_cmd                 (sd_cmd),
     .sd_dat                 (sd_dat)
 );
+
+// ---------------------------------------------------------------- floppy controller (FDC; docs/FLOPPY.md "Option B")
+wire        fx_ins, fx_go, fx_dir, fx_done, fx_err, fx_use, fx_we, fx_trd, mn_busy;
+wire [31:0] fx_lba, fx_wd, fx_q;
+wire [6:0]  fx_a;
+wire [9:0]  fx_ta;
+wire        fx_tb = fx_trd && !mn_busy;
+wire        fd_dma_req, fd_dma_ack, fd_dma_tc, fdc_irq;
+wire [7:0]  fd_dma_wd;
+`ifdef FDC
+wire        fio_rd, fio_wr, fio_a2;
+wire [3:0]  fio_be;
+wire [31:0] fio_wd;
+wire [7:0]  fio_q;
+reg         fio_rd_q;
+always @(posedge clk) fio_rd_q <= rst_n && fio_rd;
+wire [1:0]  fio_ln = fio_be[0] ? 2'd0 : fio_be[1] ? 2'd1 : fio_be[2] ? 2'd2 : 2'd3;
+reg  [1:0]  fio_lq;
+always @(posedge clk) fio_lq <= fio_ln;
+avalon_wait1r #(.DW(32), .AW(1)) fdc_wait (
+    .clk(clk), .rst_n(rst_n), .m_read(io_read && sel_fdc), .m_write(io_write && sel_fdc),
+    .m_address(io_address[2]), .m_byteenable(io_byteenable), .m_writedata(io_writedata),
+    .m_waitrequest(fio_waitrequest), .m_readdatavalid(fio_readdatavalid), .m_readdata(fio_readdata),
+    .s_read(fio_rd), .s_write(fio_wr), .s_address(fio_a2), .s_byteenable(fio_be), .s_writedata(fio_wd),
+    .s_readdata({ fio_lq == 2'd3 ? fio_q : 8'hFF, fio_lq == 2'd2 ? fio_q : 8'hFF, fio_lq == 2'd1 ? fio_q : 8'hFF, fio_lq == 2'd0 ? fio_q : 8'hFF })
+);
+fdc #(.CLK_HZ(CLK_HZ)) fdc_inst (
+    .clk(clk), .rst_n(rst_n), .a({ fio_a2, fio_ln }), .wr(fio_wr), .rd(fio_rd && !fio_rd_q), .wdata(fio_wd[8 * fio_ln +: 8]), .rdata(fio_q),
+    .irq(fdc_irq), .dreq(fd_dma_req), .dack(fd_dma_ack), .dtc(fd_dma_tc), .dma_rd(sb_dma_readdata), .dma_wd(fd_dma_wd),
+    .f_ok(mf_ok), .f_pres(mf_present), .f_idx(mf_cur[4:0]), .f_ins(fx_ins), .tb_busy(mn_busy), .tb_rd(fx_trd), .tb_a(fx_ta), .tb_q(mn_tq),
+    .bx_go(fx_go), .bx_dir(fx_dir), .bx_lba(fx_lba), .bx_done(fx_done), .bx_err(fx_err),
+    .bf_use(fx_use), .bf_a(fx_a), .bf_we(fx_we), .bf_wd(fx_wd), .bf_q(fx_q)
+);
+`else
+assign { fio_waitrequest, fio_readdatavalid, fx_go, fx_dir, fx_use, fx_we, fx_trd, fd_dma_req, fdc_irq } = 9'd0;
+assign fio_readdata = 32'd0;
+assign fx_lba = 32'd0;
+assign fx_wd = 32'd0;
+assign fx_a = 7'd0;
+assign fx_ta = 10'd0;
+assign fd_dma_wd = 8'hFF;
+`endif
 
 // The CD-ROM disc menu (docs/IDE_SD.md "The disc menu"): Ctrl+Alt+Scroll Lock (kbd_hotkey, in the keyboard's byte
 // stream below) opens it; cd_menu reads the drive's disc table, changes the disc, asks flash_nv for the settings
@@ -1630,9 +1763,10 @@ cd_menu #(.CD_DISCS(CD_DISCS)) cdmenu (
     .clk(clk), .rst_n(rst_n),
     .open(mn_open), .close(mn_close), .kev(mn_kev), .kcode(mn_kcode),
     .t_a(mn_ta), .t_q(mn_tq), .drv_ok(mn_ok), .m_present(mn_present), .m_idx(mn_cur),
+    .f_ok(mf_ok), .f_present(mf_present), .f_idx(mf_cur), .ld_fd(mn_fd),
     .ld_req(mn_ld), .ld_none(mn_none), .ld_idx(mn_idx),
     .nv_req(mn_nv_req), .nv_flags(mn_nv_flags), .nv_ncrc(mn_nv_ncrc), .nv_size(mn_nv_size),
-    .show(mn_show), .cb_we(mn_cb_we), .cb_a(mn_cb_a), .cb_d(mn_cb_d)
+    .busy(mn_busy), .show(mn_show), .cb_we(mn_cb_we), .cb_a(mn_cb_a), .cb_d(mn_cb_d)
 );
 
 // BIOS diagnostics (debug ports, POST codes, hang locator) share the UART with the
@@ -1686,7 +1820,13 @@ assign dm_readdatavalid = avm_readdatavalid;
 assign dm_waitrequest   = avm_waitrequest;
 assign dm_l2_hit        = l2_hit;
 `endif
+`ifdef PROFILE_WHY
+// (a sample every ~2 ms at 90 MHz: 12 bytes, ~6 kB/s of the UART's 11.5; not a round number, so that it drifts against timers)
+debug_monitor #(.HB_CYCLES(HB_CYCLES), .PROF_CYCLES(178931)) dbgmon (
+    .why            (c_why),
+`else
 debug_monitor #(.HB_CYCLES(HB_CYCLES)) dbgmon (
+`endif
     .clk            (clk),
     .rst_n          (rst_n),
     .io_address     (io_address),

@@ -160,32 +160,37 @@ function [2:0] il2(input [7:0] o, input o32);
     endcase
 endfunction
 // microcoded instructions: { microcoded, entry address }
+// (sys100 Y1) each entry in its own case arm: the protected-mode (q) and I/O permission variants were chosen after the
+// table, by comparing its 10-bit result (runs/sys100/round8/ment: equal to the old one for every input)
 function [10:0] ment(input f, input [7:0] o, input [7:0] m, input [7:0] lv, input [1:0] rep, input pe_, input vm_, input io_);
-    reg r;
+    reg r, q;
     begin
-        r = m[7:6] == 2'b11; ment = 11'd0;
+        r = m[7:6] == 2'b11; q = pe_ && !vm_; ment = 11'd0;
         if(!f) casez(o)
-        8'h07, 8'h17, 8'h1F:  ment = { 1'b1, `UE_POPSEG };
+        8'h07, 8'h17, 8'h1F:  ment = { 1'b1, q ? `UE_POPSEGP : `UE_POPSEG };
         8'h60:                ment = { 1'b1, `UE_PUSHA };
         8'h61:                ment = { 1'b1, `UE_POPA };
         8'h62:                if(!r) ment = { 1'b1, `UE_BOUND };
-        8'h6C, 8'h6D:         ment = { 1'b1, rep != 2'd0 ? `UE_REPINS : `UE_INS };
-        8'h6E, 8'h6F:         ment = { 1'b1, rep != 2'd0 ? `UE_REPOUTS : `UE_OUTS };
+        8'h6C, 8'h6D:         ment = { 1'b1, io_ ? (rep != 2'd0 ? `UE_IOCREPINS : `UE_IOCINS) : rep != 2'd0 ? `UE_REPINS : `UE_INS };
+        8'h6E, 8'h6F:         ment = { 1'b1, io_ ? (rep != 2'd0 ? `UE_IOCREPOUTS : `UE_IOCOUTS) : rep != 2'd0 ? `UE_REPOUTS : `UE_OUTS };
+        8'b1110_01??:         if(io_) ment = { 1'b1, `UE_IOCI };        // (step 3) I/O permission: a check routine first
+        8'b1110_11??:         if(io_) ment = { 1'b1, `UE_IOCD };
+        8'hEA:                if(q) ment = { 1'b1, `UE_JMPFP };
         8'h86, 8'h87:         ment = { 1'b1, r ? `UE_XCHGRR : `UE_XCHGRM };
-        8'h8E:                if(!r) ment = { 1'b1, `UE_MOVSRM };
+        8'h8E:                if(m[5:3] <= 3'd5 && m[5:3] != 3'd1 && (!r || q)) ment = { 1'b1, !q ? `UE_MOVSRM : r ? `UE_MOVSRRP : `UE_MOVSRMP };
         8'h8F:                if(!r) ment = { 1'b1, `UE_POPM };
         8'b10010???:          if(o[2:0] != 3'd0) ment = { 1'b1, `UE_XCHGA };
-        8'h9A:                ment = { 1'b1, `UE_CALLF };
+        8'h9A:                ment = { 1'b1, q ? `UE_CALLFP : `UE_CALLF };
         8'hA4, 8'hA5:         ment = { 1'b1, rep != 2'd0 ? `UE_REPMOVS : `UE_MOVS };
         8'hA6, 8'hA7:         ment = { 1'b1, rep == 2'd3 ? `UE_REPECMPS : rep == 2'd2 ? `UE_REPNECMPS : `UE_CMPS };
         8'hAA, 8'hAB:         if(rep != 2'd0) ment = { 1'b1, `UE_REPSTOS };       // (STOS / LODS alone: the table)
         8'hAC, 8'hAD:         if(rep != 2'd0) ment = { 1'b1, `UE_REPLODS };
         8'hAE, 8'hAF:         ment = { 1'b1, rep == 2'd3 ? `UE_REPESCAS : rep == 2'd2 ? `UE_REPNESCAS : `UE_SCAS };
-        8'hC4, 8'hC5:         if(!r) ment = { 1'b1, `UE_LXS };
+        8'hC4, 8'hC5:         if(!r) ment = { 1'b1, q ? `UE_LXSP : `UE_LXS };
         8'hC8:                ment = { 1'b1, lv[4:0] == 5'd0 ? `UE_ENTER0 : lv[4:0] == 5'd1 ? `UE_ENTER1 : `UE_ENTERN };
         8'hC9:                ment = { 1'b1, `UE_LEAVE };
-        8'hCA:                ment = { 1'b1, `UE_RETFI };
-        8'hCB:                ment = { 1'b1, `UE_RETF };
+        8'hCA:                ment = { 1'b1, q ? `UE_RETFIP : `UE_RETFI };
+        8'hCB:                ment = { 1'b1, q ? `UE_RETFP : `UE_RETF };
         8'hCC, 8'hCD:         if(!pe_) ment = { 1'b1, `UE_INT };
         8'hCE:                ment = { 1'b1, pe_ ? `UE_INTOP : `UE_INTO };
         8'hCF:                ment = { 1'b1, !pe_ ? `UE_IRET : vm_ ? `UE_IRETV : `UE_IRETP };
@@ -207,15 +212,15 @@ function [10:0] ment(input f, input [7:0] o, input [7:0] m, input [7:0] lv, inpu
             endcase
         8'hFF: if(!r) case(m[5:3])
             3'd2: ment = { 1'b1, `UE_CALLM };
-            3'd3: ment = { 1'b1, `UE_CALLFM };
-            3'd5: ment = { 1'b1, `UE_JMPFM };
+            3'd3: ment = { 1'b1, q ? `UE_CALLFMP : `UE_CALLFM };
+            3'd5: ment = { 1'b1, q ? `UE_JMPFMP : `UE_JMPFM };
             3'd6: ment = { 1'b1, `UE_PUSHM };
             default: ;
             endcase
         default: ;
         endcase
         else casez(o)
-        8'hA1, 8'hA9:                 ment = { 1'b1, `UE_POPSEG };
+        8'hA1, 8'hA9:                 ment = { 1'b1, q ? `UE_POPSEGP : `UE_POPSEG };
         8'hA2:                        ment = { 1'b1, `UE_CPUID };
         8'h00:                        if(pe_ && !vm_) case(m[5:3])                      // (step 3)
             3'd2: ment = { 1'b1, r ? `UE_LLDTR : `UE_LLDTM };
@@ -231,34 +236,10 @@ function [10:0] ment(input f, input [7:0] o, input [7:0] m, input [7:0] lv, inpu
         8'hA5, 8'hAD:                 ment = { 1'b1, r ? `UE_SHDCLR : `UE_SHDCLM };
         8'hAB, 8'hB3, 8'hBB:          if(!r) ment = { 1'b1, `UE_BTSM };
         8'hB0, 8'hB1:                 ment = { 1'b1, r ? `UE_CMPXRR : `UE_CMPXRM };
-        8'hB2, 8'hB4, 8'hB5:          if(!r) ment = { 1'b1, `UE_LXS };
+        8'hB2, 8'hB4, 8'hB5:          if(!r) ment = { 1'b1, q ? `UE_LXSP : `UE_LXS };
         8'hC0, 8'hC1:                 ment = { 1'b1, r ? `UE_XADDRR : `UE_XADDRM };
         default: ;
         endcase
-        // (step 3) protected mode (not V86): segment loads and far transfers with their checks
-        if(pe_ && !vm_) begin
-            case(ment[9:0])
-            `UE_POPSEG: ment[9:0] = `UE_POPSEGP;
-            `UE_MOVSRM: ment[9:0] = `UE_MOVSRMP;
-            `UE_LXS:    ment[9:0] = `UE_LXSP;
-            `UE_CALLF:  ment[9:0] = `UE_CALLFP;
-            `UE_CALLFM: ment[9:0] = `UE_CALLFMP;
-            `UE_JMPFM:  ment[9:0] = `UE_JMPFMP;
-            `UE_RETF:   ment[9:0] = `UE_RETFP;
-            `UE_RETFI:  ment[9:0] = `UE_RETFIP;
-            default: ;
-            endcase
-            if(!f && o == 8'h8E && r && m[5:3] <= 3'd5 && m[5:3] != 3'd1) ment = { 1'b1, `UE_MOVSRRP };
-            if(!f && o == 8'hEA) ment = { 1'b1, `UE_JMPFP };
-        end
-        if(io_ && !f) casez(o)                      // (step 3) I/O permission: a check routine first
-        8'b1110_01??: ment = { 1'b1, `UE_IOCI };
-        8'b1110_11??: ment = { 1'b1, `UE_IOCD };
-        8'h6C, 8'h6D: ment = { 1'b1, rep != 2'd0 ? `UE_IOCREPINS : `UE_IOCINS };
-        8'h6E, 8'h6F: ment = { 1'b1, rep != 2'd0 ? `UE_IOCREPOUTS : `UE_IOCOUTS };
-        default: ;
-        endcase
-        if(!f && o == 8'h8E && (m[5:3] > 3'd5 || m[5:3] == 3'd1)) ment = 11'd0;
     end
 endfunction
 
@@ -348,7 +329,12 @@ reg         ser_pend;
 reg  [2:0]  qn;
 reg         mc_st;                      // microcode: the ROM's output register holds the instruction's current word
 reg  [9:0]  mc_a;                       // ... its address
-reg  [9:0]  d2_ent0;                    // (step 3) the instruction's own entry
+// (sys100 R1) the instruction's own entry (`d2_ent0`): D1's table look-up behind D2's register (ring select -> table -> d2_ent0
+// was 12 levels, -0.27 at 100 MHz). Only the ROM's first address needs it (rom_a); the two entries D2 itself asks for are flags.
+(* keep = "true" *) reg [23:0] d2_mw;
+(* keep = "true" *) reg [5:0]  d2_mi;   // { p0f, rep, pe, vm, iochk } as D1 saw them
+wire [9:0]  d2_ent0;
+reg         d2_cm, d2_en;               // the entry is UE_CALLM / UE_ENTERN
 reg         d2_rsu, d2_lkb;              // (d2_lkb: a LOCK prefix where it is not allowed - #UD)                     // (step 3) ... the routine restarts at rsu_a0, not its entry
 // (step 3) a walk restarted a microcoded micro-op (rsu with flush): the instruction's routine goes on at its address
 reg         rsu_p;
@@ -358,7 +344,8 @@ always @(posedge clk)
     else if(flush) begin rsu_p <= rsu && ~ev_go; if(rsu) rsu_a0 <= rsu_a; end
     else if(goi) rsu_p <= 1'b0;
 reg  [4:0]  mc_cnt;                     // ENTER's copy loop: count left
-reg  [31:0] ent_d;                      // ... the next frame pointer's displacement (- i * operand bytes)
+reg  [7:0]  ent_l;                      // (-124 .. -2: the rest is ones)
+wire [31:0] ent_d = { 24'hFFFFFF, ent_l };                      // ... the next frame pointer's displacement (- i * operand bytes)
 reg  [17:0] pspd;                       // RETF n: the step of the selector's pop (operand bytes + n)
 reg         ddf;                        // DF as of the instruction in D2
 wire [`UWW-1:0] rq;                     // the ROM's output register
@@ -396,6 +383,9 @@ wire        mk_last = d2_mk[d2_Lm];
 //   mk_low:  d2_L 0 (Lm = 15) and 13-15: all marks; 1: none; 2-12: d2_mkp[d2_L - 2]
 //   mk_have: d2_cnt 0: none; 1-12: d2_mkp[d2_cnt - 1]; 13-15: all marks
 reg  [11:0] d2_mkp;
+// (callm) CALL r/m with a memory operand is two micro-ops of the ROM (load, call); it is predicted as the other near jumps are:
+// the mark is good, and its last micro-op carries PT / PTG and pushes the return stack
+wire        callm   = d2_mc && d2_cm && ~d2_us;
 wire [15:0] mklow_t  = { {3{d2_mkp[11]}}, d2_mkp[10:0], 1'b0, d2_mkp[11] };
 wire [15:0] mkhave_t = { {3{d2_mkp[11]}}, d2_mkp[11:0], 1'b0 };
 wire        mk_low_a  = mklow_t[d2_L];
@@ -405,11 +395,11 @@ function [11:0] pfor12(input [11:0] m);
     begin pfor12[0] = m[0]; for (b = 1; b < 12; b = b + 1) pfor12[b] = pfor12[b-1] | m[b]; end
 endfunction
 `ifdef CPU586
-wire        bad_now = d2_v && (pfc_now ? (d2_pbad || mk_have_a) : (d2_pbad || mk_low_a || (mk_last && (d2_mc || d2_tr))));
-wire        pt_now  = mk_last && ~d2_mc && ~d2_tr;
+wire        bad_now = d2_v && (pfc_now ? (d2_pbad || mk_have_a) : (d2_pbad || mk_low_a || (mk_last && ((d2_mc && ~callm) || d2_tr))));
+wire        pt_now  = mk_last && (~d2_mc || (callm && f_last)) && ~d2_tr;
 `else
-wire        bad_now = d2_v && (pfc_now ? (d2_pbad || mk_have_a) : (d2_pbad || mk_low_a || (mk_last && d2_mc)));
-wire        pt_now  = mk_last && ~d2_mc;
+wire        bad_now = d2_v && (pfc_now ? (d2_pbad || mk_have_a) : (d2_pbad || mk_low_a || (mk_last && d2_mc && ~callm)));
+wire        pt_now  = mk_last && (~d2_mc || (callm && f_last));
 `endif
 wire        own_d2  = d2_v && (qn == 3'd4 || ser_pend || halted || (d2_mc && ~mc_st && ~pfc_now) || bad_now || fe_rs);
 wire        emit    = d2_v && ~own_d2 && ~flush;
@@ -495,7 +485,7 @@ always @(posedge clk) if(flush && ev_go) begin                              // (
     d2_cpf <= 1'b0; d2_pfm <= 1'b0; d2_lim <= 1'b0; d2_cnt <= 4'd15; d2_b <= { 80'd0, ev_vec, 8'hCD }; d2_pos <= ev_ret; d2_L <= 4'd0; d2_pc <= 4'd0;
     d2_p66 <= 1'b0; d2_p67 <= 1'b0; d2_psv <= 1'b0; d2_ps <= 3'd0; d2_p0f <= 1'b0; d2_plk <= 1'b0; d2_rep <= 2'd0;
     d2_doff <= 2'd2; d2_dsz <= 3'd0; d2_ioff <= 3'd1;
-    d2_mcr <= 1'b1; d2_x32 <= 1'b0; d2_ent <= pe ? `UE_EVP : `UE_INT; d2_us <= 1'b1; d2_ent0 <= `UE_EVP; d2_rsu <= rsu; d2_lkb <= 1'b0;
+    d2_mcr <= 1'b1; d2_x32 <= 1'b0; d2_ent <= pe ? `UE_EVP : `UE_INT; d2_us <= 1'b1; d2_cm <= 1'b0; d2_en <= 1'b0; d2_rsu <= rsu; d2_lkb <= 1'b0;
     d2_mk <= 12'd0; d2_mkp <= 12'd0; d2_pbad <= 1'b0; d2_lgp <= 1'b0;
 `ifdef CPU586
     d2_tr <= 1'b0;
@@ -517,7 +507,8 @@ else if(goi) begin
     d2_doff <= w0[7:2] == 6'b101000 && ~p0f ? 2'd1 : sibp ? 2'd3 : 2'd2;      // (A0-A3: moffs, read as the immediate)
     d2_dsz <= hm ? dsz : 3'd0;
     d2_ioff <= 3'd1 + mlx;
-    d2_mcr <= me[10] || rsu_p; d2_x32 <= x32c && ~rsu_p; d2_us <= 1'b0; d2_ent0 <= me[9:0]; d2_rsu <= rsu_p; d2_lkb <= plk && !lockok(p0f, w0, w1);
+    d2_mcr <= me[10] || rsu_p; d2_x32 <= x32c && ~rsu_p; d2_us <= 1'b0; d2_mw <= wme; d2_mi <= { p0f, prep, pe, vm, iochk };
+    d2_cm <= ~p0f && w0 == 8'hFF && w1[5:3] == 3'd2 && w1[7:6] != 2'b11; d2_en <= ~p0f && w0 == 8'hC8 && w3[4:1] != 4'd0; d2_rsu <= rsu_p; d2_lkb <= plk && !lockok(p0f, w0, w1);
 `ifdef CPU586
     d2_tr <= tr1 && ~(plk && !lockok(p0f, w0, w1));
 `endif
@@ -588,7 +579,7 @@ reg  [31:0] dras [0:7];
 reg  [2:0]  dsp;
 wire [31:0] dras_top = dras[dsp - 3'd1];
 assign      ras_sp   = dsp;
-wire        call_op = ~d2_p0f && ~d2_mc && (o == 8'hE8 || (o == 8'hFF && rgf == 3'd2 && mod == 2'b11)) && ~d2_lkb && ~pfc_now;
+wire        call_op = ((~d2_p0f && ~d2_mc && (o == 8'hE8 || (o == 8'hFF && rgf == 3'd2 && mod == 2'b11))) || (callm && f_last)) && ~d2_lkb && ~pfc_now;
 wire        ret_op  = ~d2_p0f && ~d2_mc && (o == 8'hC3 || o == 8'hC2) && ~d2_lkb && ~pfc_now;
 wire        rr_e    = ret_op && ~mk_last;
 wire        rr_now  = emit && rr_e;
@@ -704,7 +695,7 @@ task memop(input [1:0] kind, input [3:0] len);
     begin
         u[`U_MEM] = kind; u[`U_MLEN] = len;
         u[`U_XV] = mxv; u[`U_RX] = { 1'b0, mrx }; u[`U_YV] = myv; u[`U_RY] = { 1'b0, mry }; u[`U_SC] = msc;
-        u[`U_A16] = m16r; u[`U_DISP] = mdisp; u[`U_SB] = msb;
+        u[`U_A16] = m16r; u[`U_DISP] = mdisp; u[`U_SB] = msb; u[`U_SEG] = mseg; u[`U_SCK] = 1'b1;
     end
 endtask
 // the stack: push (dir 0) / pop (dir 1) of `n` bytes, ESP stepped by `step` (pop: n + RET's immediate)
@@ -712,7 +703,7 @@ task stackop(input pop, input [3:0] n, input [17:0] step);
     begin
         u[`U_MEM] = pop ? `M_LD : `M_ST; u[`U_MLEN] = n; u[`U_XV] = 1'b1; u[`U_RX] = 4'd4;
         u[`U_SPW] = 1'b1; u[`U_SPR] = 4'd4; u[`U_SPD] = pop ? step : neg18(step[3:0]);
-        u[`U_A16] = ~stack32; u[`U_SB] = ssb;
+        u[`U_A16] = ~stack32; u[`U_SB] = ssb; u[`U_SEG] = SS; u[`U_SCK] = 1'b1;
         u[`U_DISP] = pop ? 32'd0 : neg32(n);
     end
 endtask
@@ -881,7 +872,7 @@ always @(*) begin
     // MOV AL / eAX, moffs and back
     9'b0_101000??: begin
         osz = byt ? 2'd0 : szv; u[`U_SZ] = osz; u[`U_CLS] = `C_MOV;
-        u[`U_MLEN] = byt ? 4'd1 : bv; u[`U_DISP] = moff; u[`U_SB] = ssrc;
+        u[`U_MLEN] = byt ? 4'd1 : bv; u[`U_DISP] = moff; u[`U_SB] = ssrc; u[`U_SEG] = sseg; u[`U_SCK] = 1'b1;
         if(o[1]) begin srcb(4'd0, 1'b0); u[`U_MEM] = `M_ST; end
         else begin dst(4'd0, 1'b0); u[`U_BSEL] = `B_MEM; u[`U_MEM] = `M_LD; end
     end
@@ -1036,7 +1027,7 @@ always @(*) begin
         osz = byt ? 2'd0 : szv; u[`U_SZ] = osz; u[`U_CLS] = `C_MOV;
         u[`U_MEM] = o[2] ? `M_LD : `M_ST; u[`U_MLEN] = el; u[`U_XV] = 1'b1; u[`U_RX] = o[2] ? 4'd6 : 4'd7;
         u[`U_SPW] = 1'b1; u[`U_SPR] = u[`U_RX]; u[`U_SPD] = ddf ? neg18(el) : { 14'd0, el };
-        u[`U_A16] = ~x32; u[`U_SB] = o[2] ? ssrc : esb;
+        u[`U_A16] = ~x32; u[`U_SB] = o[2] ? ssrc : esb; u[`U_SEG] = o[2] ? sseg : ES; u[`U_SCK] = 1'b1;
         if(o[2]) begin dst(4'd0, 1'b0); u[`U_BSEL] = `B_MEM; end else srcb(4'd0, 1'b0);
     end
     // flags, NOP, HLT
@@ -1168,6 +1159,17 @@ wire [15:0] rcn = rq[`UF_CNST];             // (step 3) the word's constant (SYS
 reg  [31:0] tsc_hs;
 always @(posedge clk) if(emit && d2_mc && rq[`UF_IMM] == 4'd10 && rcn[3] && ~rcn[0]) tsc_hs <= tsc[63:32];
 `endif
+wire [10:0] d2_me  = ment(d2_mi[5], d2_mw[7:0], d2_mw[15:8], d2_mw[23:16], d2_mi[4:3], d2_mi[2], d2_mi[1], d2_mi[0]);
+assign      d2_ent0 = d2_me[9:0];
+// synthesis translate_off
+reg  [9:0]  ent0_x;                     // the entry as it was, looked up in D1
+always @(posedge clk) begin
+    if(goi) begin ent0_x <= me[9:0]; end
+    if(rom_en && ~mc_st && ~d2_rsu && ~d2_us && d2_ent0 !== ent0_x) $display("[c3] ERROR %0t entry %h %h", $time, d2_ent0, ent0_x);
+    if(rst_n && d2_v && d2_mcr && ~d2_us && (d2_cm !== (ent0_x == `UE_CALLM) || d2_en !== (ent0_x == `UE_ENTERN)))
+        $display("[c3] ERROR %0t entry flags %b %b, %h", $time, d2_cm, d2_en, ent0_x);
+end
+// synthesis translate_on
 wire [9:0]  rom_a = ~mc_st ? (d2_rsu ? rsu_a0 : d2_us ? d2_ent : d2_ent0) : loopb ? rq[`UF_NXT] : mc_a + 10'd1;
 wire        rom_en = d2_v && d2_mc && (~mc_st || emit);
 c3_urom urom(.clk(clk), .en(rom_en), .addr(rom_a), .q(rq));
@@ -1190,14 +1192,14 @@ wire [31:0] mdn2_s = mdisp + 32'd2;
 always @(posedge clk) begin
     if(rom_en) mc_a <= rom_a;
     if(d2_v && d2_mc && ~mc_st) begin
-        mc_cnt <= d2_b[28:24] - 5'd1; ent_d <= neg32(bv); pspd <= { 14'd0, bv } + { 2'd0, d2_b[23:8] };
+        mc_cnt <= d2_b[28:24] - 5'd1; ent_l <= 8'd0 - { 4'd0, bv }; pspd <= { 14'd0, bv } + { 2'd0, d2_b[23:8] };
         ivt_a  <= idtr_base + (pe ? { 21'd0, vecn, 3'b000 } : { 22'd0, vecn, 2'b00 });    // (protected mode: 8-byte gates;
         ivt_a2 <= idtr_base + (pe ? { 21'd0, vecn, 3'b100 } : { 22'd0, vecn, 2'b10 });    //  the second half at +4)
         // (cyc: one 32-bit add, the 16-bit wrap a mask after it - one carry chain, not two)
         mdn    <= mdn_s & { {16{x32 || m16r}}, 16'hFFFF };
         mdn2   <= mdn2_s & { {16{x32 || m16r}}, 16'hFFFF };
     end
-    else if(emit && f_rpt && mc_cnt > 5'd1) begin mc_cnt <= mc_cnt - 5'd1; ent_d <= ent_d - { 28'd0, bv }; end
+    else if(emit && f_rpt && mc_cnt > 5'd1) begin mc_cnt <= mc_cnt - 5'd1; ent_l <= ent_l - { 4'd0, bv }; end
 end
 
 // a register code -> { register, high byte } (byte registers for an 8-bit micro-op)
@@ -1247,7 +1249,7 @@ always @(*) begin
     x[`U_SYS] = rq[`UF_AM] == 4'd7 || rq[`UF_AM] == 4'd10 || rq[`UF_AM] == 4'd13 ||        // (step 3) supervisor accesses
                 rq[`UF_SUP];        // (faultrs) an inner stack's micro-ops only - not a same-level far CALL / INT's frame
                                     //  (the whole routine was: U = 0 in #PF's error code, no U/S, R/W checks at CPL 3)
-    x[`U_UA] = mc_a; x[`U_MC] = d2_ent0 != `UE_ENTERN;       // (step 3: ENTER's copy loop counts in D2 - not restartable)
+    x[`U_UA] = mc_a; x[`U_MC] = ~d2_en;       // (step 3: ENTER's copy loop counts in D2 - not restartable)
     case(rq[`UF_IMM])
     4'd0:    x[`U_IMM] = { 16'd0, rq[`UF_CNST] };
     4'd1:    x[`U_IMM] = byt ? i8 : imv;
@@ -1302,10 +1304,11 @@ always @(*) begin
     4'd1, 4'd2, 4'd14: begin                // EA, EA + operand bytes, EA + 2 (step 3: SGDT / SIDT)
         x[`U_XV] = mxv; x[`U_RX] = { 1'b0, mrx }; x[`U_YV] = myv; x[`U_RY] = { 1'b0, mry }; x[`U_SC] = msc;
         x[`U_A16] = m16r; x[`U_DISP] = rq[`UF_AM] == 4'd2 ? mdn : rq[`UF_AM] == 4'd14 ? mdn2 : mdisp; x[`U_SB] = msb;
+        x[`U_SEG] = mseg; x[`U_SCK] = 1'b1;
         if(rq[`UF_CLS] == `C_LEA) begin x[`U_A16] = ~x32; x[`U_DISP] = (x32 || m16r) ? dval : { 16'd0, dval[15:0] }; x[`U_SB] = 32'd0; end
     end
     4'd3, 4'd4, 4'd11: begin                // PUSH, POP, STEP
-        x[`U_XV] = 1'b1; x[`U_RX] = 4'd4; x[`U_SPW] = 1'b1; x[`U_SPR] = 4'd4; x[`U_A16] = ~stack32; x[`U_SB] = ssb;
+        x[`U_XV] = 1'b1; x[`U_RX] = 4'd4; x[`U_SPW] = 1'b1; x[`U_SPR] = 4'd4; x[`U_A16] = ~stack32; x[`U_SB] = ssb; x[`U_SEG] = SS; x[`U_SCK] = 1'b1;
         x[`U_SPD] = rq[`UF_AM] == 4'd3 ? neg18(xn) : rq[`UF_POPI] ? pspd : { 14'd0, xn };
         x[`U_DISP] = rq[`UF_AM] == 4'd3 ? neg32(xn) : 32'd0;
     end
@@ -1313,18 +1316,19 @@ always @(*) begin
         x[`U_XV] = 1'b1; x[`U_RX] = rq[`UF_AM] == 4'd5 ? 4'd6 : 4'd7; x[`U_SPW] = 1'b1; x[`U_SPR] = x[`U_RX];
         x[`U_SPD] = ddf ? neg18(el) : { 14'd0, el };
         x[`U_A16] = ~x32; x[`U_SB] = rq[`UF_AM] == 4'd5 ? ssrc : esb;
+        x[`U_SEG] = rq[`UF_AM] == 4'd5 ? sseg : ES; x[`U_SCK] = 1'b1;
     end
     4'd7: x[`U_DISP] = rq[`UF_CNST] == 16'd2 ? ivt_a2 : ivt_a;       // the real-mode vector table (linear)
     4'd8: begin                             // ENTER: [eBP - i * size] (stack address size)
-        x[`U_XV] = 1'b1; x[`U_RX] = 4'd5; x[`U_A16] = ~stack32; x[`U_SB] = ssb;
+        x[`U_XV] = 1'b1; x[`U_RX] = 4'd5; x[`U_A16] = ~stack32; x[`U_SB] = ssb; x[`U_SEG] = SS; x[`U_SCK] = 1'b1;
         x[`U_DISP] = ent_d;
     end
     4'd9: begin                             // BT* m, r: T1 + T0 * operand bytes
         x[`U_XV] = 1'b1; x[`U_RX] = `R_T1; x[`U_YV] = 1'b1; x[`U_RY] = `R_T0; x[`U_SC] = o32 ? 2'd2 : 2'd1;
-        x[`U_A16] = ~x32; x[`U_SB] = msb;
+        x[`U_A16] = ~x32; x[`U_SB] = msb; x[`U_SEG] = mseg; x[`U_SCK] = 1'b1;
     end
     4'd12: begin                            // XLAT: seg:[eBX + T0]
-        x[`U_XV] = 1'b1; x[`U_RX] = 4'd3; x[`U_YV] = 1'b1; x[`U_RY] = `R_T0; x[`U_A16] = ~x32; x[`U_SB] = ssrc;
+        x[`U_XV] = 1'b1; x[`U_RX] = 4'd3; x[`U_YV] = 1'b1; x[`U_RY] = `R_T0; x[`U_A16] = ~x32; x[`U_SB] = ssrc; x[`U_SEG] = sseg; x[`U_SCK] = 1'b1;
     end
     4'd13: begin                            // (step 3) LIN: a linear address, base register + CNST (WR ? RA : RD)
         x[`U_XV] = 1'b1; x[`U_RX] = rq[`UF_WR] ? ram[4:1] : rdm[4:1]; x[`U_DISP] = { 16'd0, rq[`UF_CNST] };
@@ -1354,7 +1358,7 @@ wire [`UW-1:0] uo0 = (d2_mc && ~pfc_now && rq[`UF_CLS] != `C_TBL && ~d2_lkb) ? x
 // (desk1) an x87 instruction of several pieces: on its last piece only (PT on an earlier one: E saw a non-jump PT and
 // restarted at NXT - the rest of the instruction was lost; and the target queue was popped once a piece)
 wire        pt_e = pt_now && ~pfc_now && ~fx_more;
-wire [`UW-1:0] uo  = { uo0[`U_SOFT], jr_e, pt_e ? tq2_eip : rr_e ? dras_top : 32'd0, pt_e || jr_e || rr_e, uo0[`U_PT-1:0] };
+wire [`UW-1:0] uo  = { uo0[`U_SCK], uo0[`U_SEG], uo0[`U_SOFT], jr_e, pt_e ? tq2_eip : rr_e ? dras_top : 32'd0, pt_e || jr_e || rr_e, uo0[`U_PT-1:0] };
 assign tq2_pop = emit && pt_e;
 // (cyc) the taken-jump history as D2 sees it: a predicted-taken micro-op or D2's own redirect shifts in two bits of
 // the jump's last byte (the same bits as F and E: the PHT index of the next jumps)

@@ -102,6 +102,10 @@ reg  [31:0] fill;
 // copy
 reg         cp;                                 // the operation is a copy
 reg         back;                               // backwards (DST > SRC)
+reg  [1:0]  ci;                                 // (sys100 T3) a copy's start: clocks to go
+reg  [15:0] hm1;                                // ... its rows - 1
+reg  [23:0] pdd, pds;                           // ... that many destination / source rows, in bytes
+always @(posedge clk) begin pdd <= hm1 * r_dpitch; pds <= hm1 * r_spitch; end
 reg  [1:0]  cst;                                // 0 set up the chunk, 1 read, 2 write
 reg  [23:0] srow;                               // the current source row's first byte
 reg  [23:0] co;                                 // the chunk's offset in the row
@@ -143,14 +147,17 @@ reg         m_rd;
 reg  [23:0] rbytes;                             // row length in bytes
 reg  [31:0] wdata;
 
-assign busy         = run || m_pend;
+reg         w_en;
+reg  [2:0]  w_ra;
+wire   w_wait       = w_en && w_ra == 3'd0;        // (Q1) a start that arrives this clock
+assign busy         = run || m_pend || w_wait;
 assign m_burstcount = m_rd ? 3'd4 : 3'd1;
 assign m_read       = m_rd;
 assign m_writedata  = (cp || ex) ? wdata : fill;
 
 function [31:0] rdreg(input [2:0] r);
     case(r)
-        3'd0: rdreg = { 16'h2D42, (PAGED && EXPAND) ? 8'h06 : EXPAND ? 8'h05 : CURSOR ? 8'h04 : COPY ? 8'h03 : 8'h02, 7'd0, run || m_pend };   // version: 2 fill (memory mapped), 3 + copy, 4 + hardware cursor, 5 + mono expand
+        3'd0: rdreg = { 16'h2D42, (PAGED && EXPAND) ? 8'h06 : EXPAND ? 8'h05 : CURSOR ? 8'h04 : COPY ? 8'h03 : 8'h02, 7'd0, busy };   // version: 2 fill (memory mapped), 3 + copy, 4 + hardware cursor, 5 + mono expand
         3'd1: rdreg = { 8'd0, r_dst };
         3'd2: rdreg = { 8'd0, r_src };
         3'd3: rdreg = { r_spitch, r_dpitch };
@@ -160,14 +167,20 @@ function [31:0] rdreg(input [2:0] r);
         default: rdreg = aux;
     endcase
 endfunction
-assign mm_rdata = rdreg(mm_ra);
+assign mm_rdata = rdreg(mm_ra);                 // (a read is answered two clocks or more after a write was taken)
 always @(*) io_readdata = rdreg(ra);
 
 // register writes, from the I/O port or the memory-mapped port: only the enabled bytes
-wire        w_en   = (io_write && io_wack && sel) || mm_write;
-wire [2:0]  w_ra   = mm_write ? mm_ra : ra;
-wire [3:0]  w_be   = mm_write ? mm_be : io_byteenable;
-wire [31:0] w_data = mm_write ? mm_wdata : io_writedata;
+// (sys100 Q1) taken a clock later, from registers: the bus's grant and address decode were in front of the engine's start
+// (a multiply for row, -0.23 at 100 MHz). `busy` and the status bit are up in the clock between.
+reg  [3:0]  w_be;
+reg  [31:0] w_data;
+always @(posedge clk or negedge rst_n) if (!rst_n) w_en <= 1'b0; else w_en <= (io_write && io_wack && sel) || mm_write;
+always @(posedge clk) begin
+    w_ra   <= mm_write ? mm_ra : ra;
+    w_be   <= mm_write ? mm_be : io_byteenable;
+    w_data <= mm_write ? mm_wdata : io_writedata;
+end
 function [23:0] merge24(input [23:0] old);
     merge24 = { w_be[2] ? w_data[23:16] : old[23:16], w_be[1] ? w_data[15:8] : old[15:8],
                 w_be[0] ? w_data[7:0] : old[7:0] };
@@ -203,6 +216,13 @@ wire [24:0] left_4 = { left[24] ^ (a_dw == 24'hFFFFFC), left[23:0] - 24'd4 };
 wire        last_dw = left <= 25'd4;
 wire [23:0] wbytes = bpp16 ? { 7'd0, r_w, 1'b0 } : { 8'd0, r_w };
 wire [23:0] nrow   = row + { 8'd0, r_dpitch };
+// (sys100 G6) copy: the next rows, one cycle ahead (a row takes many cycles, so they are settled at its end): the bus's
+// waitrequest selected these adders' operands (-0.51 at 100 MHz)
+reg  [23:0] row_c, srow_c;
+always @(posedge clk) begin
+    row_c  <= back ? row - { 8'd0, r_dpitch } : nrow;
+    srow_c <= back ? srow - { 8'd0, r_spitch } : srow + { 8'd0, r_spitch };
+end
 
 // copy: the chunk at offset co of the current rows; the dst / src byte ranges
 wire [23:0] c_d0   = row + co;
@@ -232,6 +252,9 @@ wire [31:0] cdata_n = bpair_n >> { sb_n[1:0], 3'b000 };
 // chunk lengths: forward chunks start at 0 and are 256 bytes but the last; backward ones start at the last
 // 256-byte boundary below the row end
 wire [23:0] fwd_len = rbytes - co;
+// (sys100 T3) the chunk's length, a clock ahead of the set-up (ci: a clock after co moved)
+reg  [8:0]  cl_q;
+always @(posedge clk) cl_q <= fwd_len > 24'd256 ? 9'd256 : fwd_len[8:0];
 
 // the copy buffer: written as source dwords arrive (a block of its own, no reset, so it maps to LUT RAM)
 wire buf_we = COPY && run && cp && cst == 2'd1 && m_readdatavalid;
@@ -277,7 +300,7 @@ always @(posedge clk or negedge rst_n) begin
         r_dst <= 24'd0; r_src <= 24'd0; r_dpitch <= 16'd0; r_spitch <= 16'd0; r_w <= 16'd0; r_h <= 16'd0;
         r_color <= 16'd0; r_bg <= 16'd0; bpp16 <= 1'b0; fill <= 32'd0;
         row <= 24'd0; rows <= 16'd0; a <= 24'd0; left <= 25'd0;
-        cp <= 1'b0; back <= 1'b0; cst <= 2'd0; srow <= 24'd0; co <= 24'd0; clen <= 9'd0; rd_line <= 24'd0;
+        cp <= 1'b0; back <= 1'b0; cst <= 2'd0; ci <= 2'd0; hm1 <= 16'd0; srow <= 24'd0; co <= 24'd0; clen <= 9'd0; rd_line <= 24'd0;
         rd_left <= 5'd0; rx <= 7'd0; ob <= 3'd0; rx_need <= 7'd0; sbase <= 24'd0; m_rd <= 1'b0; rbytes <= 24'd0; wdata <= 32'd0;
         smap <= 1'b0;
 `ifdef BLT_BRAM
@@ -308,8 +331,8 @@ always @(posedge clk or negedge rst_n) begin
                 run <= 1'b1; cp <= 1'b1; ex <= 1'b0; bpp16 <= w_data[2]; back <= bk_; cst <= 2'd0; rows <= r_h; rbytes <= rb;
                 smap <= PAGED && EXPAND && w_data[4];
                 // backwards: start at the last row; the last chunk of the row
-                row  <= bk_ ? r_dst + (r_h - 16'd1) * r_dpitch : r_dst;
-                srow <= bk_ ? r_src + (r_h - 16'd1) * r_spitch : r_src;
+                // (sys100 T3) the multiply in three clocks of its own (ci): rows - 1, the products, the sums (-0.34 at 100 MHz)
+                row <= r_dst; srow <= r_src; ci <= 2'd3; hm1 <= r_h - 16'd1;
                 co   <= bk_ ? ((rb - 24'd1) & ~24'd255) : 24'd0;
             end
             if (EXPAND && w_ra == 3'd0 && w_be[0] && !run && w_data[1:0] == 2'd3 && r_w != 16'd0 && r_h != 16'd0) begin
@@ -362,13 +385,16 @@ always @(posedge clk or negedge rst_n) begin
         // fill: a is the dword on the bus (m_write); when the bus takes it, the next one goes up in the same cycle
         // copy
         if (PAGED && EXPAND && run && cp && smap) mra <= rd_line[20:12];   // (paged: the next line's page entry)
-        if (run && cp) begin
+        if (ci != 2'd0) begin
+            ci <= ci - 2'd1;
+            if (ci == 2'd2 && back) begin row <= row + pdd; srow <= srow + pds; end
+        end
+        if (run && cp && ci == 2'd0) begin
             case (cst)
             2'd0: begin                                  // set up the chunk at co: its length, the lines to read
                 begin : cset
                     reg [8:0] l; reg [23:0] s0, s1;
-                    l  = back ? (rbytes - co > 24'd256 ? 9'd256 : rbytes[8:0] - co[8:0]) :
-                                (fwd_len > 24'd256 ? 9'd256 : fwd_len[8:0]);
+                    l = cl_q;
                     // (backward: co is a 256-byte boundary, the chunk runs to min(co + 256, row end))
                     s0 = srow + co;
                     s1 = s0 + { 15'd0, l } - 24'd1;
@@ -410,6 +436,18 @@ always @(posedge clk or negedge rst_n) begin
                     end
                 end
             end
+            2'd3: begin                                  // (sys100 P8) the chunk is done: the next chunk / row / the end, a clock
+                cst <= 2'd0; ci <= 2'd1;                 // after its last beat (the bus's grant was these registers' enable)
+                if (!back && co + 24'd256 < rbytes) co <= co + 24'd256;
+                else if (back && co != 24'd0) co <= co - 24'd256;
+                else if (rows == 16'd1) run <= 1'b0;
+                else begin
+                    rows <= rows - 16'd1;
+                    row  <= row_c;
+                    srow <= srow_c;
+                    co   <= back ? ((rbytes - 24'd1) & ~24'd255) : 24'd0;
+                end
+            end
             default: begin                               // write the chunk: dst dword at a, one per beat
                 if (!m_write || !m_waitrequest) begin
 `ifdef BLT_BRAM
@@ -432,16 +470,7 @@ always @(posedge clk or negedge rst_n) begin
                         wdata <= cdata_n;
 `endif
                     end else begin                       // the chunk is done: the next chunk / row / the end
-                        m_write <= 1'b0; cst <= 2'd0;
-                        if (!back && co + 24'd256 < rbytes) co <= co + 24'd256;
-                        else if (back && co != 24'd0) co <= co - 24'd256;
-                        else if (rows == 16'd1) run <= 1'b0;
-                        else begin
-                            rows <= rows - 16'd1;
-                            row  <= back ? row - { 8'd0, r_dpitch } : row + { 8'd0, r_dpitch };
-                            srow <= back ? srow - { 8'd0, r_spitch } : srow + { 8'd0, r_spitch };
-                            co   <= back ? ((rbytes - 24'd1) & ~24'd255) : 24'd0;
-                        end
+                        m_write <= 1'b0; cst <= 2'd3;
                     end
                 end
             end

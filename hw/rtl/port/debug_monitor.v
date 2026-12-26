@@ -27,6 +27,8 @@
 //                                  IQ       hardware interrupts the CPU accepted
 //                                  IV       vector of the last one (low byte)
 //                                (tools/busstat.py turns these into a table)
+//   PROFILE_WHY (build option, with PROFILE and SYS1CLK) the same line with two more hex digits: core 3's reason code
+//                                for that cycle (c3_why.v; tools/whyprof.py, docs/CPI_PROFILE.md)
 //   PROFILE (build option)       every PROF_CYCLES (2 ms) the instruction's linear address as "%aaaaaaaa\n"
 //                                (sampling profiler, ~500 samples / s; tools/profile.py makes the histogram);
 //                                lowest priority: a sample is dropped while other output is being sent
@@ -66,6 +68,9 @@ module debug_monitor #(
     input               mem_readdatavalid,
     input               mem_waitrequest,
     input               l2_hit,                 // pulse: a read was an L2 hit
+`ifdef PROFILE_WHY
+    input       [4:0]   why,                    // CPU: c3_why's code for this cycle
+`endif
     input       [31:0]  linear_ip,              // CPU: CS base + EIP
     input               user_code,              // CPU: the code segment has DPL 3 (V86 / ring 3)
     input               irq_done,               // CPU accepted a hardware interrupt
@@ -303,15 +308,23 @@ wire       dl_wacc = q_io_write && !q_io_waitrequest;
 `endif
 
 `ifdef PROFILE
-reg [16:0] pf_cnt;
+reg [17:0] pf_cnt;
 reg        pend_pf;
 reg [31:0] pf_ip;
+`ifdef PROFILE_WHY
+reg [4:0]  pf_why;
+`endif
 always @(posedge clk) begin
-    if (!rst_n) begin pf_cnt <= 17'd0; end
-    else if (pf_cnt == PROF_CYCLES - 1) begin pf_cnt <= 17'd0; pf_ip <= linear_ip; end
-    else pf_cnt <= pf_cnt + 17'd1;
+    if (!rst_n) begin pf_cnt <= 18'd0; end
+    else if (pf_cnt == PROF_CYCLES - 1) begin
+        pf_cnt <= 18'd0; pf_ip <= linear_ip;
+`ifdef PROFILE_WHY
+        pf_why <= why;
+`endif
+    end
+    else pf_cnt <= pf_cnt + 18'd1;
 end
-wire pf_tick = pf_cnt == 17'd0;
+wire pf_tick = pf_cnt == 18'd0;
 `endif
 
 always @(posedge clk) begin
@@ -485,8 +498,14 @@ always @(posedge clk) begin
             msg[0] <= "%";
             msg[1] <= hex(pf_ip[31:28]); msg[2] <= hex(pf_ip[27:24]); msg[3] <= hex(pf_ip[23:20]); msg[4] <= hex(pf_ip[19:16]);
             msg[5] <= hex(pf_ip[15:12]); msg[6] <= hex(pf_ip[11:8]); msg[7] <= hex(pf_ip[7:4]); msg[8] <= hex(pf_ip[3:0]);
+`ifdef PROFILE_WHY
+            msg[9] <= hex({ 3'd0, pf_why[4] }); msg[10] <= hex(pf_why[3:0]); msg[11] <= 8'h0A;
+            m_len <= 7'd12;
+`else
             msg[9] <= 8'h0A;
-            m_len <= 7'd10; m_i <= 7'd0; `M_HB0
+            m_len <= 7'd10;
+`endif
+            m_i <= 7'd0; `M_HB0
 `endif
         end
     end

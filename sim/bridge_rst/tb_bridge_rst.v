@@ -6,9 +6,14 @@
 //      ../common/mig_app_model.v && vvp -n b.vvp
 `timescale 1ns/1ps
 module tb;
-reg clk = 0, ui_clk = 0, rst_n = 0, ui_rst = 1;
+reg clk = 0, rst_n = 0, ui_rst = 1;
 always #10    clk = ~clk;                                   // 50 MHz
+`ifdef DDR1CLK
+wire ui_clk = clk;
+`else
+reg ui_clk = 0;
 always #6.154 ui_clk = ~ui_clk;                             // 81.25 MHz
+`endif
 
 wire [27:0] app_addr; wire [2:0] app_cmd; wire app_en, app_rdy, app_wdf_wren, app_wdf_end, app_wdf_rdy;
 wire [127:0] app_wdf_data, app_rd_data; wire [15:0] app_wdf_mask; wire app_rd_data_valid, app_rd_data_end, calib;

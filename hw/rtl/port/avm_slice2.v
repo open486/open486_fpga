@@ -25,27 +25,36 @@ module avm_slice2 #(
     input               s_waitrequest,
     output              pend
 );
-localparam EW = AW + DW/8 + BW + 2 + DW;
+localparam EW = AW + DW/8 + BW + DW;
+// (sys100 G3) two entries used in turn (wp / rp) instead of a shifting pair: the slave's waitrequest - the late signal
+// here - now moves only n, rp and the head's read / write bits; it was the enable and the data select of both entries
+// (~140 flip-flops, -0.49 at 100 MHz). Same commands in the same cycles.
 reg [EW-1:0] e0, e1;
 reg [1:0]    n;
+reg          wp, rp;                            // the entry the next command goes to / the head
+reg [1:0]    h_rw, t_rw;                        // { read, write } of the head (0 when empty) and of the second command
 wire push = (m_read || m_write) && n != 2'd2;
 wire pop  = n != 2'd0 && !s_waitrequest;
-wire [EW-1:0] in = { m_read, m_write, m_address, m_byteenable, m_burstcount, m_writedata };
+wire [EW-1:0] in = { m_address, m_byteenable, m_burstcount, m_writedata };
 assign m_waitrequest = n == 2'd2;
-// (T59) only read / write are gated by n: the address and the rest straight from e0 (n was in front of the bus's
-// slave select, the memory mux and the DDR3 bridge's address compares - -0.71 ns at 58.8 MHz). With n = 0 they hold
-// the last command's values, which nothing reads without a read / write.
-wire [EW-1:0] e0_g = n != 2'd0 ? e0 : {EW{1'b0}};
-assign { s_read, s_write } = e0_g[EW-1:EW-2];
-assign { s_address, s_byteenable, s_burstcount, s_writedata } = e0[EW-3:0];
+// (T59) only read / write are 0 without a command; the address and the rest are then whatever the entry holds, which
+// nothing reads without a read / write.
+assign { s_read, s_write } = h_rw;
+assign { s_address, s_byteenable, s_burstcount, s_writedata } = rp ? e1 : e0;
 assign pend = n != 2'd0;
 always @(posedge clk or negedge rst_n) begin
-    if (!rst_n) begin n <= 2'd0; e0 <= {EW{1'b0}}; e1 <= {EW{1'b0}}; end
+    if (!rst_n) begin n <= 2'd0; wp <= 1'b0; rp <= 1'b0; h_rw <= 2'd0; t_rw <= 2'd0; e0 <= {EW{1'b0}}; e1 <= {EW{1'b0}}; end
     else begin
+        // the free entry follows the input; it counts once push moves wp on
+        if (n != 2'd2 && !wp) e0 <= in;
+        if (n != 2'd2 &&  wp) e1 <= in;
+        if (n != 2'd2) t_rw <= { m_read, m_write };
+        if (push) wp <= !wp;
+        if (pop)  rp <= !rp;
+        if (n == 2'd0 || pop) h_rw <= (n == 2'd2) ? t_rw : { m_read, m_write };
         case ({ push, pop })
-            2'b10: begin if (n == 2'd0) e0 <= in; else e1 <= in; n <= n + 2'd1; end
-            2'b01: begin e0 <= e1; n <= n - 2'd1; end
-            2'b11: begin if (n == 2'd1) e0 <= in; else begin e0 <= e1; e1 <= in; end end
+            2'b10:   n <= n + 2'd1;
+            2'b01:   n <= n - 2'd1;
             default: ;
         endcase
     end

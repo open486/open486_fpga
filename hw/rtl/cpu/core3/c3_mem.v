@@ -44,6 +44,9 @@
 //   restarts after a store into the bytes it may have fetched (`smc_rs`), and fetching waits until that store is
 //   written and its invalidation done (`smc_hold`).
 // Code: cpu_icache (as a block) behind a prefetcher (linear pointer and CS limit) and the 16-entry prefetch FIFO.
+// DMA writes (`snp_v`, snoop): the caches drop what they may hold of the line, as a 486 does. The dcache clears the whole
+//   set (one tag write, no compare) once the pipe is empty; no access is taken before that (acc), so nothing that
+//   follows the device's interrupt reads the old bytes. The icache gets an entry in the stores' invalidation queue.
 // Cache control: CR0.CD (misses are read uncached, no fills; hits still used), `cache_inv` (INVD / WBINVD: the
 //   dcache tags and the icache cleared; the dcache is write-through, so WBINVD writes nothing back). CR0.NW ignored.
 `include "c3_jit.vh"
@@ -54,6 +57,10 @@ module c3_mem(
 `endif
     input               clk,
     input               rst_n,
+`ifdef PROFILE_WHY
+    output      [1:0]   why_m,              // (PROFILE_WHY: c3_why)
+    output              why_c,
+`endif
     input       [31:0]  cr0,
     input       [31:0]  cr3,
     input               cpl3,               // CPL 3 (the U/S checks)
@@ -87,6 +94,7 @@ module c3_mem(
     output reg          wl_ok,              // translated, writable, Dirty set, within one page (paging off: 1)
     output reg  [19:0]  wl_pg, wl_pg2,      // physical page (and the next one, paging off)
     output reg          wl_smc,             // the store is within 512 bytes after the next instruction
+    output reg          st_smc,             // (alias) the store committed the cycle before is into bytes fetched since the restart
     // the walker (W)
     input               wk_req,             // level, until wk_done
     input               wk_wr,
@@ -136,7 +144,13 @@ module c3_mem(
     output reg          avm_read,
     input               avm_waitrequest,
     input               avm_readdatavalid,
-    input       [31:0]  avm_readdata
+    input       [31:0]  avm_readdata,
+    input               avm_line_v,         // (line) the whole line of the accepted 4-dword read ...
+    input       [127:0] avm_line,           // ... in the cycle before its first beat
+    // (snoop) a DMA write went to memory
+    input               snp_v,              // (pulse, registered; not while snp_busy)
+    input       [31:0]  snp_a,
+    output              snp_busy
 );
 function uc(input [31:0] p); uc = (p[31:17] == 15'h0005) || p[31:24] == 8'hE0; endfunction   // A0000-BFFFF, E0xxxxxx
 function [15:0] bmask(input [3:0] o, input [3:0] l);    // the bytes [o, o + l) of a line (within it)
@@ -207,7 +221,7 @@ reg  [3:0]   rp_l;
 reg  [19:0]  rp_pa2;
 // engine
 localparam [3:0] E_IDLE = 4'd0, E_LOOK = 4'd1, E_CMP = 4'd2, E_FILL = 4'd3, E_UNC = 4'd4, E_STW = 4'd5, E_NEXT = 4'd6,
-                 E_INJ = 4'd7, E_TLB = 4'd8, E_TLB2 = 4'd9;
+                 E_INJ = 4'd8, E_TLB = 4'd12, E_TLB2 = 4'd7;    // (sys100 X2: bit 3 = E_INJ / E_TLB, bit 2 which)
 reg  [3:0]   e_st;
 reg          e_wr, e_dead, e_hit, e_done, e_wk, e_slow, e_ucf, e_rmw, e_sys;
 reg  [3:0]   e_hway;
@@ -219,14 +233,13 @@ reg  [63:0]  e_res;
 // shift was behind the tag compare / hit select of E_CMP: tag RAM -> hit (fan-out 176) -> AND-OR -> 16:1 shift)
 reg  [127:0] e_gl;
 reg  [3:0]   e_sh;
-wire [127:0] e_gs   = e_gl >> { e_sh, 3'b000 };
+// (area) one rotation puts them in place: byte j of the result is the line's byte e_sh - e_pos + j, written for
+// e_pos <= j < e_pos + e_n (they never pass the line's end)
+wire [3:0]   e_rot  = e_sh - e_pos;
+wire [255:0] e_gs   = { e_gl, e_gl } >> { e_rot, 3'b000 };
 wire [63:0]  e_got  = e_gs[63:0];
-// the low e_n bytes of a dword pair: (1 << 8 * e_n) - 1 as one compare per byte (85 MHz: the subtraction was a
-// 64-bit carry chain in front of e_res)
-function [63:0] nmask64(input [3:0] n);
-    integer b;
-    for (b = 0; b < 8; b = b + 1) nmask64[8*b +: 8] = (n > b) ? 8'hFF : 8'h00;
-endfunction
+wire [4:0]   e_pend = { 1'b0, e_pos } + { 1'b0, e_n };
+integer      ej;
 reg          eb_req, eb_line;
 reg  [2:0]   eb_cnt;
 reg  [3:0]   eb_be;                         // (vga) an uncached read within one dword: only its bytes (as core 2)
@@ -247,7 +260,13 @@ wire         eng   = e_st != E_IDLE;
 wire         r_bad = r_v && ~r_ok && ~(flush && ~r_wr);  // R's request goes to the engine (and S's is replayed)
 
 `C3_JIT(j_acc, jit_acc, 12, clk)      // (C3_JITTER) the port takes nothing this cycle
-assign acc = ~ini && ~eng && ~rp_v && ~r_bad && k_st == K_IDLE && (~wr || (wb_n <= 4'd4 && iq_n <= 4'd4)) && ~j_acc;
+// (snoop) sn_d: the dcache set is to be cleared; sn_w: the tag write; sn_i: the icache entry is to be queued (apart from
+// sn_d: the queue may empty only after stores have been taken, which sn_d holds up)
+reg          sn_d, sn_w, sn_i;
+reg  [27:0]  sn_a;
+wire         sn_ip;                         // the icache entry goes into iq
+assign       snp_busy = sn_d || sn_w || sn_i;
+assign acc = ~ini && ~eng && ~sn_d && ~sn_w && ~rp_v && ~r_bad && k_st == K_IDLE && (~wr || (wb_n <= 4'd4 && iq_n <= 4'd4)) && ~j_acc;
 wire         take  = req && acc && ~(flush && ~wr);
 
 //==============================================================================================================
@@ -370,15 +389,34 @@ end
 //==============================================================================================================
 // icache invalidations: a store (into the write buffer) into a page the icache read code lines from
 //==============================================================================================================
-reg  [255:0] cfilt;                         // pages code lines were read from (physical bits 19:12 ^ 27:20)
+// (hold) C3_CFILT_FULL (simulation only): the filter starts full, as an operating system leaves it after a while
+`ifdef C3_CFILT_FULL
+localparam CF_RST = 1'b1;
+`else
+localparam CF_RST = 1'b0;
+`endif
+// (sys100 M2) LUT RAM, never cleared (was: by a cache flush and reset): a page marked too many costs an icache lookup per
+// store, and an operating system fills it anyway (C3_CFILT_FULL)
+reg          cfilt [0:255];                 // pages code lines were read from (physical bits 19:12 ^ 27:20)
+integer cfi;
+initial for(cfi = 0; cfi < 256; cfi = cfi + 1) cfilt[cfi] = CF_RST;
 reg  [27:0]  iq [0:7];
 reg  [2:0]   iq_rd, iq_wr;
 reg          iq_flush;                      // INVD / WBINVD: clear the icache
 wire         iq_pop;
 wire [29:0]  wb_ia   = wb_in[102:73];       // the stored dword's physical address
 wire [7:0]   wb_ih   = wb_ia[17:10] ^ wb_ia[25:18];  // (the filter index: physical bits 19:12 ^ 27:20)
-wire         iq_push = wb_push && cfilt[wb_ih];
-always @(posedge clk) if(iq_push) iq[iq_wr] <= wb_ia[29:2];
+// (hold) a store into the line invalidated last needs no second invalidation: the line cannot be back in the icache unless a
+// fill ran since (lq_v is cleared by every cycle of one; a fill's read goes after the stores in the write buffer)
+reg          lq_v;
+wire [27:0]  lq_a    = iq[iq_wr - 3'd1];
+wire         iq_push = (wb_push && cfilt[wb_ih] && ~(lq_v && ~lq_fl && lq_a == wb_ia[29:2])) || sn_ip;
+assign       sn_ip   = sn_i && ~wb_push && iq_n <= 4'd3;
+wire         lq_fl;                         // a code line is being read
+always @(posedge clk or negedge rst_n) if(!rst_n) lq_v <= 1'b0; else lq_v <= ~lq_fl && (lq_v || iq_push);
+// (sys100 I2) written for every store (iq_push - the icache compare through lq_fl - was the write enable, -0.26 at 100 MHz):
+// slot iq_wr is free (never 8 entries: acc), iq_wr / iq_n alone say whether it counts
+always @(posedge clk) if(wb_push || sn_ip) iq[iq_wr] <= wb_push ? wb_ia[29:2] : sn_a;
 always @(posedge clk or negedge rst_n) begin
     if(!rst_n) begin iq_rd <= 3'd0; iq_wr <= 3'd0; iq_n <= 4'd0; end
     else begin
@@ -418,6 +456,7 @@ always @(*) begin
     else if(e_st == E_FILL && eb_done) begin
         twe = 1'b1; dwe = 1'b1; wway = 4'd1 << rr; wa = e_idx; twd = { 1'b1, e_a[31:12] }; wbe = 16'hFFFF; wdl = bus_line;
     end
+    else if(sn_w) begin twe = 1'b1; wway = 4'hF; wa = sn_a[7:0]; end        // (the pipe is empty)
     else if(e_st == E_STW && e_hit && wb_n <= 4'd6) begin
         dwe = 1'b1; wway = e_hway; wa = e_idx; wbe = bmask(e_o, e_n); wdl = e_dl;
     end
@@ -426,7 +465,9 @@ always @(*) begin
     else if(e_st == E_TLB) begin tl_a = { e_lpg1, 12'd0 }; tl_phys = 1'b0; tl_rmw = e_rmw; tl_sys = e_sys; end
     else if(k_st != K_IDLE) begin tl_a = k_a; tl_phys = 1'b0; tl_rmw = 1'b0; tl_sys = 1'b0; end
     else                   begin tl_a = addr; tl_phys = wr; tl_rmw = trmw; tl_sys = tsys; end
-    tk_a = (e_st == E_INJ || e_st == E_TLB || k_st != K_IDLE) ? tl_a : tla;
+    // (sys100 T1) written out: with tl_a here the store queue's address (addr) was still in this mux (q_rdy / m_rr -> addr -> TLB)
+    // (sys100 X2) selected by single state bits. The walker's address only where its look-up is used (K_LOOK; k_st[1] = 2, 3, 6, 7)
+    tk_a = e_st[3] ? (e_st[2] ? { e_lpg1, 12'd0 } : rp_a) : k_st[1] ? k_a : tla;
 end
 
 //==============================================================================================================
@@ -459,6 +500,18 @@ task k_fault(input p);
         wk_done <= 1'b1; wk_flt <= 1'b1; wk_cr2 <= k_a; wk_err <= { k_us, k_wr, p }; k_st <= K_IDLE;
     end
 endtask
+always @(posedge clk or negedge rst_n) begin
+    if(!rst_n) begin sn_d <= 1'b0; sn_w <= 1'b0; sn_i <= 1'b0; end
+    else begin
+        sn_w <= 1'b0;
+        if(snp_v) begin sn_d <= 1'b1; sn_i <= 1'b1; end
+        else begin
+            if(sn_d && k_idle && k_st == K_IDLE && ~ini) begin sn_d <= 1'b0; sn_w <= 1'b1; end
+            if(sn_ip) sn_i <= 1'b0;
+        end
+    end
+end
+always @(posedge clk) if(snp_v) sn_a <= snp_a[31:4];
 integer i;
 always @(posedge clk or negedge rst_n) begin
     if(!rst_n) begin
@@ -523,11 +576,11 @@ always @(posedge clk or negedge rst_n) begin
             e_st <= E_NEXT;
         end
         E_NEXT: begin
-            if(~e_wr) e_res <= e_res | ((e_got & nmask64(e_n)) << { e_pos, 3'b000 });
+            for(ej = 0; ej < 8; ej = ej + 1) if(~e_wr && ej >= e_pos && ej < e_pend) e_res[8*ej +: 8] <= e_got[8*ej +: 8];
             if(e_rem != 4'd0) begin
                 e_n <= e_rem; e_rem <= 4'd0; e_pos <= e_n;
                 e_d <= e_d >> { e_n, 3'b000 };
-                if(e_a[11:4] != 8'hFF) begin e_a <= { e_a[31:4] + 28'd1, 4'd0 }; e_st <= E_LOOK; end
+                if(e_a[11:4] != 8'hFF) begin e_a <= { e_a[31:12], e_a[11:4] + 8'd1, 4'd0 }; e_st <= E_LOOK; end
                 else if(e_wr || ~pg) begin e_a <= { e_pa2, 12'd0 }; e_st <= E_LOOK; end      // the next page
                 else e_st <= E_TLB;                                                         // (a load: translate it)
             end
@@ -633,26 +686,18 @@ wire [15:0]  wl_b2    = wl_lin[21:6] + 16'd1;
 wire [7:0]   wl_h2    = wl_b2[7:0] ^ wl_b2[15:8];
 // (cyc) a second hash of the block (a Bloom filter of two: a store restarts only when both say "fetched"; data 16 KB
 //  from code no longer aliases on the first hash alone)
-wire [7:0]   wl_g     = { wl_lin[9:6], wl_lin[13:10] } ^ wl_lin[21:14] ^ wl_lin[29:22];
-wire [23:0]  wl_b3    = wl_lin[29:6] + 24'd1;
-wire [7:0]   wl_g2    = { wl_b3[3:0], wl_b3[7:4] } ^ wl_b3[15:8] ^ wl_b3[23:16];
 wire         wl_x     = { 1'b0, wl_lin[5:0] } + { 3'd0, wl_len } > 7'd64;     // the store crosses into the next block
-wire         f_accd;
 always @(posedge clk or negedge rst_n)
-    if(!rst_n) begin f_seen <= 256'd0; f_seen2 <= 256'd0; ws_v <= 1'b0; ws_x <= 1'b0; ws_h <= 8'd0; ws_h2 <= 8'd0; end
+    if(!rst_n) begin ws_v <= 1'b0; ws_x <= 1'b0; ws_h <= 8'd0; ws_h2 <= 8'd0; end
     else begin
-        if(pr_reset) f_seen <= 256'd0; else if(f_accd) f_seen[fh_f] <= 1'b1;
-        if(pr_reset) f_seen2 <= 256'd0; else if(f_accd) f_seen2[fg_f] <= 1'b1;
         if(pr_reset) ws_v <= 1'b0; else if(wl_go) ws_v <= wl_sel; else if(st_push) ws_v <= 1'b0;
-        if(wl_go) begin ws_h <= wl_h; ws_h2 <= wl_h2; ws_x <= wl_x; end
+        if(wl_go) begin ws_h <= wl_h; ws_h2 <= wl_h2; ws_x <= wl_x; ws_b <= wl_lin[11:6]; end
     end
 always @(posedge clk) if(wl_go) begin
     wl_ok  <= ~pg || (|s2 && wl_end <= 13'h1000);
     wl_pg  <= pg ? pg2 : wl_lin[31:12];
     wl_pg2 <= wl_lin[31:12] + 20'd1;
-    wl_smc <= wl_dist[31:9] == 23'd0 ||
-              ((f_seen[wl_h] || (f_accd && fh_f == wl_h)) && (f_seen2[wl_g] || (f_accd && fg_f == wl_g))) ||
-              (wl_x && (f_seen[wl_h2] || (f_accd && fh_f == wl_h2)) && (f_seen2[wl_g2] || (f_accd && fg_f == wl_g2)));
+    wl_smc <= wl_dist[31:9] == 23'd0;
 end
 
 //==============================================================================================================
@@ -681,8 +726,8 @@ wire [31:0]  readcode_address;
 reg  [31:0]  bus_code;
 wire [31:0]  cs_limit = cs_cache[55] ? { cs_cache[51:48], cs_cache[15:0], 12'hFFF } : { 12'd0, cs_cache[51:48], cs_cache[15:0] };
 (* keep = "true" *) wire [31:0] r_lin = cs_base + prefetch_eip;    // (cyc: kept - fp's next-value select stays after the add)
-reg  [32:0]  f_ll;                                  // the last byte within the CS limit, linear (bit 32: no limit)
-always @(posedge clk or negedge rst_n) if(!rst_n) f_ll <= 33'h1_0000_0000; else f_ll <= { 1'b0, cs_base } + { 1'b0, cs_limit };
+(* use_dsp = "yes" *) reg [32:0] f_ll;                                  // the last byte within the CS limit, linear (bit 32: no limit)
+always @(posedge clk) f_ll <= { 1'b0, cs_base } + { 1'b0, cs_limit };
 reg  [31:0]  fp;
 reg          f_on;                                  // fetching (off after a marker, until a restart)
 assign       pf_linear = fp;
@@ -700,7 +745,15 @@ wire [5:0]   bt_i  = t1_lin[9:4];
 wire         bt_we;
 wire [3:0]   bt_ws;                                 // the way written (one-hot)
 wire [52:0]  bt_wd;
-reg  [63:0]  bvl [0:3];
+// (sys100 M3) the write one clock later, from registers (t1_lin -> compare -> way -> write enables was -0.5 at 100 MHz),
+// and the clear of a bad prediction's two sets in two clocks (bc_*)
+reg          t2_we, t2_tk;
+reg  [3:0]   t2_ws;
+reg  [5:0]   t2_i;
+reg  [52:0]  t2_wd;
+wire         bc_we;
+wire [5:0]   bc_i;
+wire [3:0]   f_vl, bt_vl;
 // return stack (8, circular; no repair after a restart)
 reg  [31:0]  ras [0:7];
 reg  [2:0]   rsp;
@@ -733,7 +786,7 @@ generate for(pb = 0; pb < 4; pb = pb + 1) begin : pht
     assign f_pc[pb] = pm[f_pi];
 end endgenerate
 wire [3:0]   f_e [0:3];
-wire [52:0]  bt_ew [0:3];
+wire [20:0]  bt_ew [0:3];
 wire [4:0]   f_nw [0:3];
 wire [31:0]  f_tw [0:3];
 wire [1:0]   f_yw [0:3];
@@ -748,18 +801,29 @@ localparam [12:0] BT_TM = 13'h1FFF;
 `endif
 genvar bw;
 generate for(bw = 0; bw < 4; bw = bw + 1) begin : btw
-    reg  [52:0] m [0:63];
-    wire [52:0] fe = m[f_bi];
+    // (area) the target apart from the rest: training reads only the tag, end, type and counter, and a jump not taken
+    // leaves its target alone
+    reg  [20:0] m  [0:63];
+    reg  [31:0] mg [0:63];
+    wire [52:0] fe = { m[f_bi], mg[f_bi] };
     assign bt_ew[bw] = m[bt_i];
-    always @(posedge clk) if(bt_we && bt_ws[bw]) m[bt_i] <= bt_wd;
+    always @(posedge clk) if(t2_we && t2_ws[bw]) m[t2_i] <= t2_wd[52:32];
+    always @(posedge clk) if(t2_we && t2_ws[bw] && t2_tk) mg[t2_i] <= t2_wd[31:0];
+    // (sys100 M3) the valid bits beside the entries (LUT RAM; were flip-flops): one write a clock, a clear first
+    reg        vm [0:63];
+    integer    vi;
+    initial for(vi = 0; vi < 64; vi = vi + 1) vm[vi] = 1'b0;
+    always @(posedge clk) if(bc_we || (t2_we && t2_ws[bw])) vm[bc_we ? bc_i : t2_i] <= ~bc_we;
+    assign f_vl[bw] = vm[f_bi];
+    assign bt_vl[bw] = vm[bt_i];
     assign f_e[bw]  = fe[39:36];
     assign f_yw[bw] = fe[35:34];
-    assign f_t[bw]  = bvl[bw][f_bi] && ((fe[52:40] ^ fp[22:10]) & BT_TM) == 13'd0 && fe[39:36] >= fp[3:0] && (fe[35:34] != 2'd0 || ~f_pc[fe[37:36]][1]);
+    assign f_t[bw]  = f_vl[bw] && ((fe[52:40] ^ fp[22:10]) & BT_TM) == 13'd0 && fe[39:36] >= fp[3:0] && (fe[35:34] != 2'd0 || ~f_pc[fe[37:36]][1]);
     assign f_ok[bw] = f_t[bw] && ~(f_atl && fe[39:36] > f_ll[3:0]);
     assign f_nw[bw] = { 1'b0, fe[39:36] } - { 1'b0, fp[3:0] } + 5'd1;
     assign f_tw[bw] = fe[35:34] == 2'd3 ? ras_top : fe[31:0];
     assign f_xw[bw] = fe[35:34] == 2'd3 ? f_rx : fe[31:12] != fp[31:12];
-    assign bt_h[bw] = bvl[bw][bt_i] && bt_ew[bw][52:40] == t1_lin[22:10] && bt_ew[bw][39:36] == t1_lin[3:0];
+    assign bt_h[bw] = bt_vl[bw] && bt_ew[bw][20:8] == t1_lin[22:10] && bt_ew[bw][7:4] == t1_lin[3:0];
 end endgenerate
 // the first predicted-taken way from fp on (ends differ within a set; ties go to the lower way)
 function fst(input [1:0] i);
@@ -791,27 +855,85 @@ reg          c_v, c_tk, c_cd, c_dead, f_rq;
 reg  [31:0]  c_a, c_tgt;
 reg  [19:0]  c_pa;
 reg  [4:0]   c_n;
+reg          f_undo;                                // (sys100 N1) ... and what the read before them was
+reg  [31:0]  fp_o, m_a, m_teip;
+reg  [5:0]   gh_o;
+reg  [2:0]   rsp_o;
+reg  [19:0]  m_pa;
+reg  [4:0]   m_n;
+reg          m_tk, m_cd;
 reg  [3:0]   pq_n;
 // (step 4) self-modifying code with predicted fetch: the code fetched since the last restart may be anywhere, so the
 // 64-byte blocks read (hashed to 256 bits) are kept (`f_seen`, cleared at a restart); a store into one restarts after it
 // (wl_smc). While the store is between E->W and its commit, F reads no block of its hash (`ws_blk`); after the commit the
 // code-page filter's smc_hold covers it.
-reg  [255:0] f_seen, f_seen2;
+// (sys100 M1) LUT RAM holding the number of the restart the block was last read after (6 bits, `f_ep`); "seen" = the present
+// number, so a restart only counts (were 2 x 256 flip-flops cleared at once, with four 256:1 selects). An entry left 64
+// restarts ago reads as seen: one restart too many, as a hash collision.
+reg  [5:0]   f_ep;
+reg  [5:0]   fs_a [0:255];
+reg  [5:0]   fs_b [0:255];
+integer fsi;
+initial for(fsi = 0; fsi < 256; fsi = fsi + 1) begin fs_a[fsi] = 6'd0; fs_b[fsi] = 6'd0; end
 reg  [7:0]   ws_h, ws_h2;
 reg          ws_v, ws_x;
+reg  [5:0]   ws_b;                                  // (hold) the store's 64-byte block in its page (physical = linear)
 wire [7:0]   fh_f   = fp[13:6] ^ fp[21:14];
-wire [7:0]   fg_f   = { fp[9:6], fp[13:10] } ^ fp[21:14] ^ fp[29:22];
 wire         ws_blk = ws_v && (fh_f == ws_h || (ws_x && fh_f == ws_h2));
+// (alias) `f_seen` / `f_seen2` keep the PHYSICAL blocks read since the last restart (set from C's registers), and a store is
+// checked when it commits, by its physical address: a store through another linear address of the same page is seen too
+// (as on a 486, whose cache is physical). The answer (`st_smc`, a register) reaches W the cycle after the store: the next
+// instruction to end restarts what follows it. Bytes that follow the store directly are wl_dist's (they need no jump).
+wire [21:0]  cs_blk  = { c_pa[15:0], c_a[11:6] };                       // C's block, physical bits 27:6
+wire [7:0]   ch_f    = cs_blk[7:0] ^ cs_blk[15:8];
+wire [7:0]   ch_g    = { cs_blk[3:0], cs_blk[7:4] } ^ cs_blk[15:8] ^ { 2'd0, cs_blk[21:16] };
+wire [21:0]  sp_blk  = { st_pg[15:0], ws_b };
+wire [21:0]  sp_blk2 = { ws_b == 6'h3F ? st_pg2[15:0] : st_pg[15:0], ws_b + 6'd1 };
+wire [7:0]   sh_f    = sp_blk[7:0] ^ sp_blk[15:8];
+wire [7:0]   sh_g    = { sp_blk[3:0], sp_blk[7:4] } ^ sp_blk[15:8] ^ { 2'd0, sp_blk[21:16] };
+wire [7:0]   sh_f2   = sp_blk2[7:0] ^ sp_blk2[15:8];
+wire [7:0]   sh_g2   = { sp_blk2[3:0], sp_blk2[7:4] } ^ sp_blk2[15:8] ^ { 2'd0, sp_blk2[21:16] };
+always @(posedge clk or negedge rst_n) if(!rst_n) f_ep <= 6'd1; else if(pr_reset) f_ep <= f_ep + 6'd1;
+always @(posedge clk) if(c_v) begin fs_a[ch_f] <= f_ep; fs_b[ch_g] <= f_ep; end    // (at a restart: the old number)
+wire         fs_h1   = fs_a[sh_f] == f_ep && fs_b[sh_g] == f_ep;
+wire         fs_h2   = fs_a[sh_f2] == f_ep && fs_b[sh_g2] == f_ep;
+wire         st_hit  = fs_h1 || (c_v && cs_blk == sp_blk) || (ws_x && (fs_h2 || (c_v && cs_blk == sp_blk2)));
+// synthesis translate_off
+reg  [255:0] f_seen, f_seen2;               // the exact lists: a hit there must be one here
+integer      fs_n, fs_x;
+initial begin fs_n = 0; fs_x = 0; end
+always @(posedge clk or negedge rst_n)
+    if(!rst_n || pr_reset) begin f_seen <= 256'd0; f_seen2 <= 256'd0; end
+    else if(c_v) begin f_seen[ch_f] <= 1'b1; f_seen2[ch_g] <= 1'b1; end
+wire         fs_e1 = f_seen[sh_f] && f_seen2[sh_g], fs_e2 = f_seen[sh_f2] && f_seen2[sh_g2];
+always @(posedge clk) if(rst_n && st_push) begin
+    fs_n = fs_n + 1;
+    if((fs_e1 && ~fs_h1) || (ws_x && fs_e2 && ~fs_h2)) $display("[c3] ERROR %0t a store into fetched code missed", $time);
+    if((fs_h1 && ~fs_e1) || (ws_x && fs_h2 && ~fs_e2)) fs_x = fs_x + 1;
+end
+final if($test$plusargs("memst")) $display("[c3 memst] %0d stores, %0d false seen, %0d jumps trained", fs_n, fs_x, bt_nn);
+// synthesis translate_on
+// a read R issues in the cycle the store commits (`pend` holds the later ones): compared the cycle after, from C
+reg          sl_v, sl_x;
+reg  [21:0]  sl_b, sl_b2;
+wire         sl_hit  = sl_v && c_v && (cs_blk == sl_b || (sl_x && cs_blk == sl_b2));
+always @(posedge clk or negedge rst_n)
+    if(!rst_n) begin st_smc <= 1'b0; sl_v <= 1'b0; sl_x <= 1'b0; sl_b <= 22'd0; sl_b2 <= 22'd0; end
+    else begin
+        st_smc <= ~pr_reset && ((st_push && st_hit) || sl_hit);
+        sl_v <= st_push && ~pr_reset; sl_x <= ws_x; sl_b <= sp_blk; sl_b2 <= sp_blk2;
+    end
 wire         ic_hit, ic_busy, ic_clr_done;
 wire [127:0] ic_line;
 wire         ic_cd    = pg ? cp_cd : cd;
+assign       lq_fl    = f_st == F_FILL || f_st == F_FINV || c_miss;
 wire         f_idle   = f_st == F_RUN && ~c_v && ~ic_busy;
-wire         rd_go    = f_on && f_st == F_RUN && ~ic_busy && ~pr_reset && ~smc_hold && (~pg || cp_ok) && pq_n <= 4'd5 &&
-                        iq_n == 4'd0 && ~iq_flush && ~f_past && ~ws_blk;
+wire         sp_blkd;
+wire         rd_go    = f_on && f_st == F_RUN && ~ic_busy && ~pr_reset && ~smc_hold && ~pend[fp[11:6]] && (~pg || cp_ok) && pq_n <= 4'd5 &&
+                        iq_n <= 4'd2 && ~iq_flush && ~f_past && ~ws_blk && ~sp_blkd;
 wire         c_miss   = c_v && ~ic_hit;
 wire         f_acc    = rd_go && ~c_miss;           // R's read goes on (a miss in C cancels it)
-assign       f_accd   = rd_go;
-wire         inv_rd   = f_idle && iq_n != 4'd0 && ~pr_reset;
+wire         inv_rd   = f_idle && iq_n != 4'd0 && ~pr_reset && ~rd_go;   // (one read port: a fetch goes first while the queue is short)
 // (gate) an invalidation while the miss waits for `spend` (its read not on the bus yet: it goes after the stores now
 // in the write buffer, so it cannot bring older bytes than the invalidation). Without it: the read waits until the
 // stores have left the store queue, the stores wait for room in iq (acc: iq_n <= 4), and iq empties only in F_RUN -
@@ -820,12 +942,38 @@ wire         rc_sblk;
 wire         inv_fl   = f_st == F_FILL && rc_sblk && ~ic_busy && iq_n != 4'd0 && ~pr_reset;
 assign       iq_pop   = f_st == F_INV || f_st == F_FINV;
 wire         c_push   = c_v && ic_hit && ~pr_reset;
+`ifdef PROFILE_WHY
+assign       why_m    = k_st != K_IDLE ? 2'd3 : e_st == E_UNC ? 2'd2 : (eng || r_bad) ? 2'd1 : 2'd0;
+assign       why_c    = f_st == F_FILL;
+`endif
 wire         fill_dn  = f_st == F_FILL && ~f_rq && readcode_done;
 wire         l_push   = f_on && f_past && f_idle && ~pr_reset && pq_n <= 4'd7 && ~ct_v;      // the limit marker
 // the translation (paging)
 reg          cp_v, cp_ok, cp_cd;
 reg  [19:0]  cp_lin, cp_pa;
 reg          ct_v, ct_miss, smc_hold;
+reg  [63:0]  pend;                                  // (hold) blocks (by page offset) of the committed stores not yet written / invalidated
+wire         st_cf    = st_push && (cfilt[st_pg[7:0] ^ st_pg[15:8]] || (ws_x && cfilt[st_pg2[7:0] ^ st_pg2[15:8]]));
+// (sys100 M5) set one clock later, from registers (page -> filter -> 64 enables was -0.63 at 100 MHz); in the clock between,
+// F does not read the store's blocks at all (sp_blkd), code page or not
+reg          sp_v, sp_cf, sp_x;
+reg  [5:0]   sp_b, sp_b1;
+always @(posedge clk or negedge rst_n) if(!rst_n) sp_v <= 1'b0; else sp_v <= st_push;
+always @(posedge clk) begin sp_cf <= st_cf; sp_x <= ws_x; sp_b <= ws_b; sp_b1 <= ws_b + 6'd1; end
+assign       sp_blkd  = sp_v && (fp[11:6] == sp_b || (sp_x && fp[11:6] == sp_b1));
+wire         st_dn    = sq_empty && k_idle && wb_n == 4'd0 && iq_n == 4'd0 && ~avm_write && f_st != F_INV && f_st != F_FINV;
+always @(posedge clk or negedge rst_n)
+    if(!rst_n) pend <= 64'd0;
+    else if(sp_v && sp_cf) pend <= pend | (64'd1 << sp_b) | ({ 63'd0, sp_x } << sp_b1);
+    else if(st_dn) pend <= 64'd0;
+// synthesis translate_off
+reg  [63:0]  pend_x;                        // the list as it was set in the store's own cycle: no read may go into it
+always @(posedge clk or negedge rst_n)
+    if(!rst_n) pend_x <= 64'd0;
+    else if(st_cf) pend_x <= (st_dn ? 64'd0 : pend_x) | (64'd1 << ws_b) | ({ 63'd0, ws_x } << (ws_b + 6'd1));
+    else if(st_dn) pend_x <= 64'd0;
+always @(posedge clk) if(rst_n && rd_go && pend_x[fp[11:6]]) $display("[c3] ERROR %0t a code read into a held block", $time);
+// synthesis translate_on
 wire         tinv_now = tlb_flush || tlb_inv;
 wire         ct_want  = pg && ~cp_ok && ~ct_miss && ~pr_reset && ~ct_v && f_on && f_idle;
 // (85 MHz timing) the code fetch's TLB read port: a copy of each way's tag / page / U / UC (LUT RAM, written with
@@ -867,29 +1015,36 @@ always @(posedge clk or negedge rst_n) begin
             if(ct_good_r) begin cp_v <= 1'b1; cp_ok <= 1'b1; cp_lin <= fp[31:12]; cp_pa <= ct_pg_r; cp_cd <= ct_uc_r; end
             else begin ct_miss <= 1'b1; cm_lin <= fp; end
         end
-        else if(f_acc && f_xpg) cp_ok <= 1'b0;
-        if(smc_rs || (st_push && cfilt[st_pg[7:0] ^ st_pg[15:8]])) smc_hold <= 1'b1;
+        else if(rd_go && f_xpg) cp_ok <= 1'b0;
+        else if(f_undo) cp_ok <= cp_v;              // (N1: the page fp went back to)
+        if(smc_rs) smc_hold <= 1'b1;
         else if(sq_empty && k_idle && wb_n == 4'd0 && iq_n == 4'd0 && ~avm_write) smc_hold <= 1'b0;
     end
 end
 // fp, the C stage, the fill / invalidation sequencing
 always @(posedge clk or negedge rst_n) begin
     if(!rst_n) begin
-        fp <= 32'hFFFFFFF0; f_on <= 1'b1; f_st <= F_RUN; c_v <= 1'b0; c_dead <= 1'b0; f_rq <= 1'b0; rsp <= 3'd0; gh_f <= 6'd0;
+        fp <= 32'hFFFFFFF0; f_on <= 1'b1; f_st <= F_RUN; c_v <= 1'b0; c_dead <= 1'b0; f_rq <= 1'b0; rsp <= 3'd0; gh_f <= 6'd0; f_undo <= 1'b0;
     end
     else begin
         f_rq <= 1'b0;
+        // (sys100 N1) fp, the history, the return stack's pointer and C's registers move with every read, hit or miss in C (the
+        // icache's compare was their enable, -0.37 at 100 MHz); a read a miss cancelled is taken back the clock after, when the
+        // fill has begun and nothing looks at them. C's missed line is kept in m_* for the fill.
+        f_undo <= rd_go && c_miss;
         if(pr_reset) begin fp <= r_lin; f_on <= 1'b1; gh_f <= gh_rs; end
         else begin
-            if(f_acc) fp <= fp_nx;
-            if(f_acc && f_tk) gh_f <= { gh_f[3:0], f_bend[1:0] ^ f_bend[3:2] };
+            if(rd_go) fp <= fp_nx; else if(f_undo) fp <= fp_o;
+            if(rd_go) begin if(f_tk) gh_f <= { gh_f[3:0], f_bend[1:0] ^ f_bend[3:2] }; end
+            else if(f_undo) gh_f <= gh_o;
             if(l_push || t_push) f_on <= 1'b0;
         end
-        if(f_acc && f_tk && f_btyp == 2'd2) rsp <= rsp + 3'd1;
-        else if(f_acc && f_tk && f_btyp == 2'd3) rsp <= rsp - 3'd1;
+        if(rd_go && f_tk && f_btyp == 2'd2) rsp <= rsp + 3'd1;
+        else if(rd_go && f_tk && f_btyp == 2'd3) rsp <= rsp - 3'd1;
+        else if(f_undo && ~pr_reset) rsp <= rsp_o;
         else if(pr_reset) rsp <= ras_sp;                // (cyc: wrong-path pushes / pops undone - the pointer)
         if(pr_reset || c_miss) c_v <= 1'b0; else c_v <= rd_go;
-        if(f_acc && ~pr_reset) begin c_a <= fp; c_pa <= pg ? cp_pa : fp[31:12]; c_n <= f_n; c_tk <= f_tk; c_tgt <= fp_nx; c_cd <= ic_cd; end
+        if(rd_go) begin c_a <= fp; c_pa <= pg ? cp_pa : fp[31:12]; c_n <= f_n; c_tk <= f_tk; c_tgt <= fp_nx; c_cd <= ic_cd; end
         case(f_st)
         F_RUN:  if(c_miss && ~pr_reset) begin f_st <= F_FILL; f_rq <= 1'b1; c_dead <= 1'b0; end
                 else if(inv_rd) f_st <= F_INV;
@@ -898,6 +1053,10 @@ always @(posedge clk or negedge rst_n) begin
         default: f_st <= F_RUN;                     // F_INV: the compare / drop
         endcase
     end
+end
+always @(posedge clk) begin
+    if(rd_go) begin fp_o <= fp; gh_o <= gh_f; rsp_o <= rsp; end
+    if(c_v) begin m_a <= c_a; m_pa <= c_pa; m_n <= c_n; m_tk <= c_tk; m_teip <= c_teip; m_cd <= c_cd; end
 end
 wire         f_push = f_acc && f_tk && f_btyp == 2'd2;
 // (90 MHz) the slot and data select without C's miss (iq_rd -> icache compare -> c_miss -> f_acc was on rw_d):
@@ -911,11 +1070,23 @@ always @(posedge clk) begin
     if(rw_v) ras[rw_a] <= rw_d;
 end
 assign readcode_do      = f_rq;
-assign readcode_address = { c_pa, c_a[11:4], 4'h0 };
-c3_icache icache(.clk(clk), .rst_n(rst_n), .rd(rd_go || inv_rd || inv_fl), .ridx((inv_rd || inv_fl) ? iq[iq_rd][7:0] : fp[11:4]),
-                 .cidx(iq_pop ? iq[iq_rd][7:0] : c_a[11:4]), .ctag(iq_pop ? iq[iq_rd][27:8] : c_pa),
+assign readcode_address = { m_pa, m_a[11:4], 4'h0 };
+// (sys100 I1) the compare stage's index and tag, one register for both users, loaded with the read: a fetch's (c_a / c_pa's
+// values) or the queued invalidation's (it was iq[iq_rd] -> tag compare -> hit -> f_acc / the fetch FIFO in F_INV, -0.29
+// at 100 MHz). Loaded on rd_go, not f_acc: after a read a miss cancelled neither c_v nor iq_pop is up, it is not used.
+wire [27:0]  iq_hd = iq[iq_rd];
+reg  [27:0]  cx;                            // { tag, index }
+always @(posedge clk)
+    if(inv_rd || inv_fl) cx <= iq_hd;
+    else if(rd_go)       cx <= { pg ? cp_pa : fp[31:12], fp[11:4] };
+// synthesis translate_off
+always @(posedge clk) if(rst_n && ((c_v && ~pr_reset && cx !== { c_pa, c_a[11:4] }) || (iq_pop && cx !== iq_hd)))
+    $display("[c3] ERROR %0t icache compare address %h (c_v %b iq_pop %b)", $time, cx, c_v, iq_pop);
+// synthesis translate_on
+c3_icache icache(.clk(clk), .rst_n(rst_n), .rd(rd_go || inv_rd || inv_fl), .ridx((inv_rd || inv_fl) ? iq_hd[7:0] : fp[11:4]),
+                 .cidx(cx[7:0]), .ctag(cx[27:8]),
                  .touch(c_push), .hit(ic_hit), .line(ic_line), .inv(iq_pop),
-                 .fill(fill_dn && ~c_cd), .fidx(c_a[11:4]), .ftag(c_pa), .fline(bus_line),
+                 .fill(fill_dn && ~m_cd), .fidx(m_a[11:4]), .ftag(m_pa), .fline(bus_line),
                  .clr(iq_flush && f_idle && ~ic_clr_done), .busy(ic_busy), .clr_done(ic_clr_done));
 always @(posedge clk or negedge rst_n) begin
     if(!rst_n) iq_flush <= 1'b0;
@@ -929,10 +1100,15 @@ wire         pq_pop  = pf_accept;
 wire         pq_push = (c_push || (fill_dn && ~c_dead && ~pr_reset) || l_push || t_push) && ~pr_reset;
 wire [31:0]  c_teip  = c_tgt - cs_base;
 wire [171:0] pq_wd   = l_push ? { 2'd1, 170'd0 } : t_push ? { 2'd2, 170'd0 } :
-                       { 2'd0, c_tk, c_teip, c_a[3:0], c_n, fill_dn ? bus_line : ic_line };
+                       fill_dn ? { 2'd0, m_tk, m_teip, m_a[3:0], m_n, bus_line } : { 2'd0, c_tk, c_teip, c_a[3:0], c_n, ic_line };
 assign pf_data  = pq[pq_rd];
 assign pf_empty = pq_n == 4'd0;
-always @(posedge clk) if(pq_push) pq[pq_wr] <= pq_wd;
+// (sys100 M4) written whenever there is room, pushed or not (the icache's compare was the write enable of 172 bits, -0.59
+// at 100 MHz): the entry at pq_wr counts only once pq_wr / pq_n move
+always @(posedge clk) if(~pq_n[3]) pq[pq_wr] <= pq_wd;
+// synthesis translate_off
+always @(posedge clk) if(rst_n && pq_push && pq_n[3]) $display("[c3] ERROR %0t the fetch FIFO overflows", $time);
+// synthesis translate_on
 always @(posedge clk or negedge rst_n) begin
     if(!rst_n) begin pq_rd <= 3'd0; pq_wr <= 3'd0; pq_n <= 4'd0; end
     else if(pr_reset) begin pq_rd <= 3'd0; pq_wr <= 3'd0; pq_n <= 4'd0; end
@@ -955,28 +1131,33 @@ wire         bt_hit = |bt_h;
 // (pseudo-random: a loop with more jumps in a line than ways keeps some of them)
 reg  [7:0]   bt_lf;
 wire [1:0]   bt_rr = bt_lf[1:0];
-wire [3:0]   bt_iv  = { ~bvl[3][bt_i], ~bvl[2][bt_i], ~bvl[1][bt_i], ~bvl[0][bt_i] };
+wire [3:0]   bt_iv  = ~bt_vl;
 wire [3:0]   bt_if  = bt_iv & ~(bt_iv - 4'd1);       // the first invalid way
 assign       bt_ws  = bt_hit ? bt_h : bt_iv != 4'd0 ? bt_if : (4'd1 << bt_rr);
-wire [52:0]  bt_e   = ({53{bt_h[0]}} & bt_ew[0]) | ({53{bt_h[1]}} & bt_ew[1]) | ({53{bt_h[2]}} & bt_ew[2]) | ({53{bt_h[3]}} & bt_ew[3]);
-wire [1:0]   bt_ctr = bt_e[33:32];
+wire [1:0]   bt_ctr = ({2{bt_h[0]}} & bt_ew[0][1:0]) | ({2{bt_h[1]}} & bt_ew[1][1:0]) | ({2{bt_h[2]}} & bt_ew[2][1:0]) | ({2{bt_h[3]}} & bt_ew[3][1:0]);
 wire [1:0]   bt_nc  = t1_tk ? (bt_hit ? (bt_ctr == 2'd3 ? 2'd3 : bt_ctr + 2'd1) : 2'd2) : (bt_ctr == 2'd0 ? 2'd0 : bt_ctr - 2'd1);
 assign       bt_we  = t1_v && (t1_tk || bt_hit);
-assign       bt_wd  = { t1_lin[22:10], t1_lin[3:0], t1_typ, bt_nc, t1_tk ? t1_tgt : bt_e[31:0] };
+assign       bt_wd  = { t1_lin[22:10], t1_lin[3:0], t1_typ, bt_nc, t1_tgt };
 // (cyc) a bad prediction: the sets of the restart's line and the next one (an instruction spans at most two lines; the
 // entry that marked a byte inside it is in one of them) are invalidated the cycle after (the index registered)
 reg          bi_v;
 reg  [5:0]   bi_i;
 always @(posedge clk) begin bi_v <= rst_n && bt_clr; bi_i <= r_lin[9:4]; end
-wire [5:0]   bi_i1 = bi_i + 6'd1;
-integer bk;
+// (sys100 M3) the next line's set first (F may already be reading the first one), then the restart's own
+reg          bi_v1;
+reg  [5:0]   bi_l;
+always @(posedge clk) begin bi_v1 <= rst_n && bi_v; bi_l <= bi_i; end
+assign       bc_we = bi_v || bi_v1;
+assign       bc_i  = bi_v ? bi_i + 6'd1 : bi_l;
+always @(posedge clk) begin t2_we <= rst_n && bt_we; t2_tk <= t1_tk; t2_ws <= bt_ws; t2_i <= bt_i; t2_wd <= bt_wd; end
 always @(posedge clk or negedge rst_n)
-    if(!rst_n) begin for(bk = 0; bk < 4; bk = bk + 1) bvl[bk] <= 64'd0; bt_lf <= 8'h5A; end
-    else begin
-        if(bt_we && ~bt_hit) bt_lf <= { bt_lf[6:0], bt_lf[7] ^ bt_lf[5] ^ bt_lf[4] ^ bt_lf[3] };
-        if(bi_v) for(bk = 0; bk < 4; bk = bk + 1) begin bvl[bk][bi_i] <= 1'b0; bvl[bk][bi_i1] <= 1'b0; end
-        else if(bt_we) for(bk = 0; bk < 4; bk = bk + 1) if(bt_ws[bk]) bvl[bk][bt_i] <= 1'b1;
-    end
+    if(!rst_n) bt_lf <= 8'h5A;
+    else if(bt_we && ~bt_hit) bt_lf <= { bt_lf[6:0], bt_lf[7] ^ bt_lf[5] ^ bt_lf[4] ^ bt_lf[3] };
+// synthesis translate_off
+integer      bt_nn;
+initial bt_nn = 0;
+always @(posedge clk) if(rst_n && bt_we) bt_nn = bt_nn + 1;
+// synthesis translate_on
 
 
 //==============================================================================================================
@@ -994,7 +1175,10 @@ reg  [3:0]   be1;
 wire         b_wend   = b_state == B_WRITE && ~avm_waitrequest && b_cnt == 2'd0;   // a write's last beat goes now
 assign wb_pop         = (b_state == B_IDLE || b_wend) && wb_n != 4'd0;               // (writes back to back)
 assign eb_done        = eb_trig;
-assign readcode_done  = b_state == B_IDLE && rc_trig;
+assign readcode_done  = rc_trig;
+// (line) this request's line: it was accepted (avm_read is down), a 4-dword read (b_lr), and its line was not taken yet
+reg          b_early, b_lr;
+wire         line_go  = avm_line_v && ~avm_read && ~b_early && (b_state == B_CODE || (b_state == B_READ && b_lr));
 assign readcode_partial_done = b_state == B_CODE && avm_readdatavalid && b_cnt != 2'd3;
 always @(posedge clk or negedge rst_n) begin
     if(!rst_n) begin rc_held <= 1'b0; rc_addr <= 32'd0; end
@@ -1019,46 +1203,54 @@ always @(posedge clk or negedge rst_n) begin
     else if(st_push) spend <= spend | (32'd1 << sp_h(st_pg[7:0] ^ st_pg[15:8])) | (32'd1 << sp_h(st_pg2[7:0] ^ st_pg2[15:8]));
     else if(sq_empty && k_idle && ~wb_push) spend <= 32'd0;
 end
-always @(posedge clk or negedge rst_n) begin
-    if(!rst_n) cfilt <= 256'd0;
-    else if(cache_inv) cfilt <= 256'd0;
-    else if(b_state == B_IDLE && wb_n == 4'd0 && ~(eb_req && ~eb_trig) && rc_go) cfilt[rc_h] <= 1'b1;
-end
+// (sys100 I3) the page's bit from a registered index, set in every cycle the code read is asked for (from f_rq, the first
+// cycle the bus can take it, until it is done): never later than the bus read's own cycle, where the bit was set before
+// (c_pa -> hash -> 256 enables, -0.3 at 100 MHz). Every cycle: a cache_inv in between clears the filter. c_pa holds
+// from the miss to the end of the fill.
+reg  [7:0]   rc_hq;
+// (sys100 V2) an entry's second dword, taken the clock after the entry from a copy of the buffer's head (the bus's grant ->
+// waitrequest was the enable of these 36 bits)
+reg          b_tk, b_tkq;
+reg  [35:0]  wb_hq;
+always @(posedge clk) wb_hq <= { wb_head[67:64], wb_head[31:0] };
+wire [31:0]  wd1_n = b_tkq ? wb_hq[31:0] : wd1;
+wire [3:0]   be1_n = b_tkq ? wb_hq[35:32] : be1;
+always @(posedge clk) if(c_v) rc_hq <= c_pa[7:0] ^ c_pa[15:8];      // (N1: the missed line's, until the next compare)
+always @(posedge clk) if(f_rq || rc_held) cfilt[rc_hq] <= 1'b1;
 always @(posedge clk or negedge rst_n) begin
     if(!rst_n) begin
         b_state <= B_IDLE; b_cnt <= 2'd0; b_i <= 2'd0; bus0 <= 32'd0; bus1 <= 32'd0; bus2 <= 32'd0; bus3 <= 32'd0; bus_code <= 32'd0;
-        rc_trig <= 1'b0; eb_trig <= 1'b0; wd1 <= 32'd0; be1 <= 4'd0;
+        rc_trig <= 1'b0; eb_trig <= 1'b0; b_early <= 1'b0; wd1 <= 32'd0; be1 <= 4'd0; b_tkq <= 1'b0;
         avm_address <= 32'd0; avm_writedata <= 32'd0; avm_byteenable <= 4'd0; avm_burstcount <= 3'd0; avm_write <= 1'b0; avm_read <= 1'b0;
     end
     else begin
-        eb_trig <= 1'b0;
+        eb_trig <= 1'b0; rc_trig <= 1'b0; b_tk = 1'b0;
         case(b_state)
         B_IDLE: begin
-            if(rc_trig) rc_trig <= 1'b0;
             if(wb_n != 4'd0) begin             // { dword address, two, be0, be1, d0, d1 }
-                avm_address <= { wb_head[102:73], 2'd0 }; avm_byteenable <= wb_head[71:68]; be1 <= wb_head[67:64];
-                avm_writedata <= wb_head[63:32]; wd1 <= wb_head[31:0];
+                avm_address <= { wb_head[102:73], 2'd0 }; avm_byteenable <= wb_head[71:68];
+                avm_writedata <= wb_head[63:32]; b_tk = 1'b1;
                 avm_burstcount <= wb_head[72] ? 3'd2 : 3'd1; b_cnt <= wb_head[72] ? 2'd1 : 2'd0;
                 avm_write <= 1'b1; b_state <= B_WRITE;
             end
             else if(eb_req && ~eb_trig) begin
                 avm_address <= eb_line ? { e_a[31:4], 4'd0 } : { e_a[31:2], 2'd0 }; avm_byteenable <= eb_line ? 4'hF : eb_be;  // (vga)
-                avm_burstcount <= eb_cnt; b_cnt <= eb_cnt[1:0] - 2'd1; b_i <= 2'd0;
+                avm_burstcount <= eb_cnt; b_cnt <= eb_cnt[1:0] - 2'd1; b_i <= 2'd0; b_lr <= eb_line;
                 avm_read <= 1'b1; b_state <= B_READ;
             end
-            else if(rc_go) begin
+            else begin                              // (sys100 G7) the code read's address without rc_go: nothing reads it without avm_read
                 avm_address <= { b_rc_addr[31:2], 2'd0 }; avm_byteenable <= 4'hF; avm_burstcount <= 3'd4;
-                avm_read <= 1'b1; b_cnt <= 2'd3; b_state <= B_CODE;
+                if(rc_go) begin avm_read <= 1'b1; b_cnt <= 2'd3; b_state <= B_CODE; end
             end
         end
         B_WRITE: if(~avm_waitrequest) begin
             if(b_cnt == 2'd0 && wb_n != 4'd0) begin   // the next entry right away
-                avm_address <= { wb_head[102:73], 2'd0 }; avm_byteenable <= wb_head[71:68]; be1 <= wb_head[67:64];
-                avm_writedata <= wb_head[63:32]; wd1 <= wb_head[31:0];
+                avm_address <= { wb_head[102:73], 2'd0 }; avm_byteenable <= wb_head[71:68];
+                avm_writedata <= wb_head[63:32]; b_tk = 1'b1;
                 avm_burstcount <= wb_head[72] ? 3'd2 : 3'd1; b_cnt <= wb_head[72] ? 2'd1 : 2'd0;
             end
             else if(b_cnt == 2'd0) begin avm_write <= 1'b0; b_state <= B_IDLE; end
-            else begin avm_writedata <= wd1; avm_byteenable <= be1; b_cnt <= b_cnt - 2'd1; end
+            else begin avm_writedata <= wd1_n; avm_byteenable <= be1_n; b_cnt <= b_cnt - 2'd1; end
         end
         B_READ: begin
             if(avm_readdatavalid) begin
@@ -1069,7 +1261,7 @@ always @(posedge clk or negedge rst_n) begin
                 default: bus3 <= avm_readdata;
                 endcase
                 b_i <= b_i + 2'd1; b_cnt <= b_cnt - 2'd1;
-                if(b_cnt == 2'd0) begin eb_trig <= 1'b1; b_state <= B_IDLE; end
+                if(b_cnt == 2'd0) begin eb_trig <= ~b_early; b_state <= B_IDLE; end
             end
             if(~avm_waitrequest) avm_read <= 1'b0;
         end
@@ -1083,11 +1275,18 @@ always @(posedge clk or negedge rst_n) begin
                 default: bus3 <= avm_readdata;
                 endcase
                 b_cnt <= b_cnt - 2'd1;
-                if(b_cnt == 2'd0) begin rc_trig <= 1'b1; b_state <= B_IDLE; end
+                if(b_cnt == 2'd0) begin rc_trig <= ~b_early; b_state <= B_IDLE; end
             end
             if(~avm_waitrequest) avm_read <= 1'b0;
         end
         endcase
+        b_tkq <= b_tk; wd1 <= wd1_n; be1 <= be1_n;
+        // (line) the whole line at once: the request is done now; the beats still come and write the same bytes again
+        if(b_state == B_IDLE) b_early <= 1'b0;
+        else if(line_go) begin
+            { bus3, bus2, bus1, bus0 } <= avm_line; b_early <= 1'b1;
+            if(b_state == B_READ) eb_trig <= 1'b1; else rc_trig <= 1'b1;
+        end
     end
 end
 
@@ -1116,6 +1315,11 @@ initial begin
     if($value$plusargs("c3pgst=%h", pgw_t)) begin pgw_st = pgw_t[31:12]; pgw_on = 1'b1; end
 end
 always @(posedge clk) if(rst_n) begin
+    if(b_early && avm_readdatavalid && b_state != B_IDLE && avm_readdata !== bus_line[32 * (b_state == B_READ ? b_i : 2'd3 - b_cnt) +: 32])
+        $display("[c3] ERROR %0t line beat %h differs", $time, avm_readdata);
+    if(rd_go && (inv_rd || inv_fl)) $display("[c3] ERROR %0t icache port used twice", $time);
+    if(wb_push && iq_n == 4'd8) $display("[c3] ERROR %0t icache invalidation queue: a store with 8 entries", $time);
+    if((f_rq || rc_held) && ~rc_trig && rc_hq !== rc_h) $display("[c3] ERROR %0t code filter index %h != %h", $time, rc_hq, rc_h);
     if(iq_push && iq_n == 4'd8 && ~iq_pop) $display("[c3] ERROR %0t icache invalidation queue overflow", $time);
     if(eq_ck && (eq_r !== (r_a[11:4] == s_idx) || eq_2 !== (w2_idx == s_idx)))
         $display("[c3] ERROR %0t early index compares %b%b != %b%b", $time, eq_r, eq_2, r_a[11:4] == s_idx, w2_idx == s_idx);

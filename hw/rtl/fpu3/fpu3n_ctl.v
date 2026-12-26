@@ -112,6 +112,13 @@ wire [15:0] sw = { es, c3, top, c2, c1, c0, es, sf, flags };
 assign ferr = es;
 assign status = sw;
 assign control = cw;
+// (sys100 F3) the instruction / data pointers are written in the cycle after the dispatch, from copies of the ACC
+// registers loaded every cycle: disp (S's hazards, ~12 levels) was the enable of these 107 flip-flops (-0.37 at 100 MHz).
+// Readers: the environment stores (IS, two or more cycles after their dispatch) and k_* at the next dispatch (fx_v there)
+reg         fx_v, fx_m;
+reg  [31:0] x_ip, x_dp;
+reg  [15:0] x_cs, x_ds;
+reg  [10:0] x_op;
 // state at a store's start (restored on abort)
 reg  [15:0] k_cw;
 reg  [5:0]  k_flags;
@@ -140,6 +147,7 @@ reg  [31:0] pb [0:6];
 reg         acc_hold;                           // FLDENV / FRSTOR: pieces read by the microcode
 reg         sbusy;                              // a store / FNSTSW AX until its output is decided
 wire        a_ready = a_v && (!a_load || a_nin == a_n);
+wire [5:0]  ih  = { a_nin, 1'b0 } - 6'd14, ih1 = ih + 6'd1;   // the image halfwords of the piece on din (>= 7)
 // its memory operand's type: 1 m32 real, 2 m64 real, 3 m16 int, 4 m32 int, 5 m64 int, 0 raw
 wire [2:0]  a_esc = a_op[10:8], a_reg = a_op[5:3];
 wire        a_mem = a_op[7:6] != 2'b11;
@@ -187,6 +195,8 @@ reg  [10:0] c_op;
 reg         c_op16, c_pm, c_md, c_msn;
 reg  [4:0]  c_n;
 reg  [26:0] c_wm;
+reg  [2:0]  mt_q;
+wire [79:0] mbs;                                // mb for a word in the clock after the dispatch (raw formats)
 reg  [79:0] mb;                                 // its memory operand (pieces 0..2)
 
 // ================================================================ microcode sequencer state
@@ -289,22 +299,24 @@ reg  [TW-1:0] tg;
 reg         bcd_run, bcd_done;
 wire        is_go;
 wire        rd_free = !rd_v || !is_v || is_go;  // RD can take a micro-op (RD moves on, or is empty)
+(* keep = "true" *) wire [7:0] est;            // (below)
+wire        eci;
 wire        quiet = !rd_v && !is_v && !w_v && (tbusy == {NT{1'b0}});
 
 // conditions
 reg         cnd;
 always @* begin
     case (u_cond)
-    COND_E0:     cnd = empty[ab0];
-    COND_E1:     cnd = empty[ab1];
-    COND_EI:     cnd = empty[abi];
-    COND_ENF:    cnd = !empty[abn];
+    COND_E0:     cnd = est[0];           // (sys100 Y2: by stack position, from registers only)
+    COND_E1:     cnd = est[1];
+    COND_EI:     cnd = eci;              // (no such word has its own index, u_rik; checked below)
+    COND_ENF:    cnd = !est[7];
     COND_IM:     cnd = cw[0];
     COND_DM:     cnd = cw[1];
     COND_ZM:     cnd = cw[2];
     COND_MD:     cnd = c_md;
     COND_MSN:    cnd = c_msn;
-    COND_MSIGN:  cnd = mb[79];          // (FBLD: raw)
+    COND_MSIGN:  cnd = mbs[79];          // (FBLD: raw)
     COND_UF_TAN: cnd = uf[UF_TAN];
     COND_UF_LP1: cnd = uf[UF_LP1];
     COND_UF_SWAP: cnd = uf[UF_SWAP];
@@ -361,16 +373,20 @@ end
 // top + u_i -> rmap -> rfa -> pend[...] (ROM clock-to-out, then ~7 levels to s_go). Same values every cycle:
 //   pst[j] = pend[rmap[top + j]] (ST(j)'s pending bit), est[j] = empty[top + j]; ST(-1) (PUSH) = ST(7)
 (* keep = "true" *) wire [7:0] pst;
-(* keep = "true" *) wire [7:0] est;
+// (sys100 Y3) rms[j] = rmap[top + j]: the map kept in stack order (the two muxes before pend were 1.8 ns of the enables'
+// path). A word's push / pops / exchange move it along; after any other change of top it is read again: one clock without
+// rms_ok, which holds only the words that read registers.
+reg  [2:0]  rms [0:7];
+reg         rms_ok, rms_bad;
 genvar gj;
 generate for (gj = 0; gj < 8; gj = gj + 1) begin : g_pst
     wire [2:0] aj = top + gj[2:0];
-    assign pst[gj] = pend[rmap[aj]];
+    assign pst[gj] = pend[rms[gj]];
     assign est[gj] = empty[aj];
 end endgenerate
-wire        pci = pst[c_op[2:0]], eci = est[c_op[2:0]];
+wire        pci = pst[c_op[2:0]];
+assign      eci = est[c_op[2:0]];
 wire        p_i = u_rik ? pst[u_k[2:0]] : pci;          // ST(i) of the word (u_i)
-wire        e_i = u_rik ? est[u_k[2:0]] : eci;
 // a register-file operand's pending bit (rfa's cases, in its order)
 function pf(input [4:0] s, input [7:0] ps, input pi, input [16:0] pd);
     begin
@@ -384,23 +400,64 @@ function pf(input [4:0] s, input [7:0] ps, input pi, input [16:0] pd);
         endcase
     end
 endfunction
-wire        fault = |(u_chk & { c_msn, c_md, !est[7], e_i, est[1], est[0] });
+wire        fault = |(u_chk & { c_msn, c_md, !est[7], eci, est[1], est[0] });
 wire        ser = cw[5:0] != 6'h3F;
 wire        u_defer = ser && u_ex && u_fl && (u_td == 2'd1 || u_td == 2'd2);
 wire        u_outw = u_obgo || u_dob || u_isf == ISF_ENV || u_isf == ISF_ENVM || u_isf == ISF_CWOUT ||
                      u_isf == ISF_SWOUT || u_isf == ISF_IMGW || u_isf == ISF_BCDS;
 wire        hz_drn  = (u_drn || ser_wait) && !quiet;
 wire        hz_late = u_cond[5] && (rd_v || is_v);
-wire        hz_reg  = u_pipe && (pf(u_asel, pst, p_i, pend) || pf(u_bsel, pst, p_i, pend) ||
+wire        hz_reg  = u_pipe && (!rms_ok || pf(u_asel, pst, p_i, pend) || pf(u_bsel, pst, p_i, pend) ||
                                  (u_act != ACT_NONE && pf(u_dsel, pst, p_i, pend)));
 wire        hz_tag  = u_ex && tbusy[tg];
 wire        hz_out  = u_outw && outing;
 wire        hz_pipe = u_pipe && !rd_free;
+// synthesis translate_off
+always @(posedge clk) if (rst_n) begin
+    if (s_v && u_rik && (u_cond == COND_EI || u_chk[2] || u_rnf == RNF_XCH)) $display("[fpu3n] ERROR %0t a word with its own index tests ST(i)", $time);
+    if (s_v && ((u_cond == COND_E0 && cnd !== empty[ab0]) || (u_cond == COND_E1 && cnd !== empty[ab1]) ||
+                (u_cond == COND_EI && cnd !== empty[abi]) || (u_cond == COND_ENF && cnd !== !empty[abn]))) $display("[fpu3n] ERROR %0t condition", $time);
+    if (rms_ok) for (rmc = 0; rmc < 8; rmc = rmc + 1)
+        if (rms[rmc] !== rmap[top + rmc[2:0]]) $display("[fpu3n] ERROR %0t map in stack order %0d: %0d %0d", $time, rmc, rms[rmc], rmap[top + rmc[2:0]]);
+end
+integer rmc;
+// synthesis translate_on
 // (dispatch replaces mb: not while RD holds a micro-op that reads it)
 wire        rd_um = rd_v && ((rd_asel >= SEL_M32R && rd_asel <= SEL_MI64) || (rd_bsel >= SEL_M32R && rd_bsel <= SEL_MI64));
 wire        hz_idle = u_idle && (!a_ready || rd_um);
 wire        s_go = s_v && !abort && !hz_drn && !hz_late && !hz_reg && !hz_tag && !hz_out && !hz_pipe && !hz_idle && !j_s;
 wire        eff = s_go && !u_idle && !fault;   // the micro-op's effects
+wire        env_go = s_v && !abort && !hz_drn && !hz_late && !hz_tag && !hz_out && !hz_pipe && !hz_idle && !j_s && !u_idle;
+reg         disp_q;
+reg  [31:0] pb0_q;                              // pb[0] as of the clock before: a new instruction may start, with its first
+always @(posedge clk) pb0_q <= pb[0];           // piece, in the dispatch's own clock
+assign      mbs = disp_q ? { pb[2][15:0], pb[1], pb0_q } : mb;
+initial disp_q = 1'b0;
+// synthesis translate_off
+always @(posedge clk) if (rst_n && s_v && (u_rnf == RNF_FINIT || u_rnf == RNF_FLDENV) && env_go !== eff)
+    $display("[fpu3n] ERROR %0t env_go %b eff %b", $time, env_go, eff);
+reg  [79:0] mbx;                               // mb as it was, loaded at the dispatch
+always @(posedge clk) begin
+    if (disp) case (a_mt)
+        3'd1:    mbx <= cv32(pb[0]);
+        3'd2:    mbx <= cv64({ pb[1], pb[0] });
+        3'd3:    mbx <= { 16'h403E, { 48{ pb[0][15] } }, pb[0][15:0] };
+        3'd4:    mbx <= { 16'h403E, { 32{ pb[0][31] } }, pb[0] };
+        3'd5:    mbx <= { 16'h403E, pb[1], pb[0] };
+        default: mbx <= { pb[2][15:0], pb[1], pb[0] };
+    endcase
+    if (rst_n && !disp_q && mb !== mbx) $display("[fpu3n] ERROR %0t memory operand %h %h", $time, mb, mbx);
+    if (rst_n && rd_um && rd_v && disp_q) $display("[fpu3n] ERROR %0t memory operand read too early", $time);
+    if (rst_n && disp_q && s_v && ((u_rnf == RNF_FLDCW && mbs[15:0] !== mbx[15:0]) || (u_cond == COND_MSIGN && mbs[79] !== mbx[79])))
+        $display("[fpu3n] ERROR %0t raw memory operand", $time);
+end
+reg  [106:0] kx;                               // the pointers as they were kept at the dispatch itself
+always @(posedge clk) begin
+    if (disp) kx <= { fx_v ? { x_ip, x_cs, x_op } : { fip, fcs, fop }, (fx_v && fx_m) ? { x_dp, x_ds } : { fdp, fds } };
+    if (rst_n && abort && !a_v && kx !== (disp_q ? { fip, fcs, fop, fdp, fds } : { k_fip, k_fcs, k_fop, k_fdp, k_fds }) && kx !== 107'd0)
+        $display("[fpu3n] ERROR %0t kept pointers %h", $time, kx);
+end
+// synthesis translate_on
 // an END word dispatches the next instruction itself (no IDLE word between) when it is there, the word does not read
 // mb at RD (dispatch replaces it), and not in serial mode (there the IDLE word waits for ser_wait)
 wire        u_um = u_pipe && ((u_asel >= SEL_M32R && u_asel <= SEL_MI64) || (u_bsel >= SEL_M32R && u_bsel <= SEL_MI64));
@@ -432,13 +489,23 @@ always @(posedge clk) if (uw_k !== { uw_b[F_MK1_L+2], uw_b[F_ASEL_L+1] })
     $display("[fpu3n] ERROR %0t micro-op ROM LUT copy %b != block RAM %b", $time, uw_k, { uw_b[F_MK1_L+2], uw_b[F_ASEL_L+1] });
 // synthesis translate_on
 
+// synthesis translate_off
+reg  [159:0] kx_old;                            // as it was: read when S sends a word
+wire [159:0] kx_new = { krom.rom[u_k], krom.rom[kab] };
+always @(posedge clk) begin
+    if (s_go && u_pipe) kx_old <= kx_new;
+    if (rst_n && rd_v && { kqa, kqb } !== kx_old) $display("[fpu3n] ERROR %0t constants", $time);
+end
+// synthesis translate_on
 // constants: port A k (KON), port B k + 1 / kp / a BCD digit
 wire        u_kb = u_asel == SEL_KDIG || u_bsel == SEL_KDIG || u_bsel == SEL_KON1 || u_bsel == SEL_KP;
-wire [3:0]  dig = mb[{ lc, 2'b00 } +: 4];
+wire [3:0]  dig = mbs[{ lc, 2'b00 } +: 4];
 wire [7:0]  kab = (u_asel == SEL_KDIG || u_bsel == SEL_KDIG) ? KDIG_BASE + { 4'd0, dig } :
                   (u_bsel == SEL_KP) ? kp : u_k + 8'd1;
 wire [79:0] kqa, kqb;
-wire        k_en = s_go && u_pipe;
+// (sys100 V1) read whenever RD can take a micro-op, not only when S sends one (the hazards were four block RAMs' enable, -0.35
+// at 100 MHz): then RD is empty the clock after, and nobody looks at the constants
+wire        k_en = rd_free;
 fpu3n_krom krom (.clk(clk), .ena(k_en), .enb(k_en), .aa(u_k), .ab(kab), .qa(kqa), .qb(kqb));
 
 // ================================================================ the execution table (by tag)
@@ -701,20 +768,28 @@ reg [5:0]  f_or;
 always @(posedge clk) begin
     ax_we <= 1'b0;
     img_we <= 5'd0;
+    // (sys100 G5) the image's write data and address follow din in every cycle (start, from the ROM word, was in their
+    // enable: -0.4 at 100 MHz); img_we decides. ISF_IMGW below overrides them
+    img_wa[ih % 5] <= ih / 5; img_wd[ih % 5] <= din[15:0]; img_wa[ih1 % 5] <= ih1 / 5; img_wd[ih1 % 5] <= din[31:16];
     if (!rst_n) begin
         cw <= 16'h037F; flags <= 6'd0; sf <= 1'b0; { c3, c2, c1, c0 } <= 4'd0; top <= 3'd0; empty <= 8'hFF;
         for (i = 0; i < 8; i = i + 1) rmap[i] <= i[2:0];
+        for (i = 0; i < 8; i = i + 1) rms[i] <= i[2:0];
+        rms_ok <= 1'b1;
         fip <= 32'd0; fdp <= 32'd0; fcs <= 16'd0; fds <= 16'd0; fop <= 11'd0;
         a_v <= 1'b0; a_nin <= 5'd0; acc_hold <= 1'b0; cbusy <= 1'b0; sbusy <= 1'b0; out_skip <= 1'b0; outing <= 1'b0;
         nout <= 5'd0; o_n <= 5'd0;
         s_v <= 1'b0; s_pc <= IDLE_ADDR; lc <= 5'd0; kp <= 8'd0; uf <= 8'd0; uq <= 2'd0;
         uc_gt <= 1'b0; uc_wr <= 1'b0; q_rnd <= 1'b0; ser_wait <= 1'b0;
         rd_v <= 1'b0; is_v <= 1'b0; pend <= 17'd0; tbusy <= {NT{1'b0}}; tpre <= {NT{1'b0}}; tdead <= {NT{1'b0}}; tg <= {TW{1'b0}}; snapped <= 1'b0;
-        bcd_run <= 1'b0; bcd_done <= 1'b0;
+        bcd_run <= 1'b0; bcd_done <= 1'b0; fx_v <= 1'b0;
         c1_own_v <= 1'b0; cc_own_v <= 1'b0; c1_own_is <= 1'b0; cc_own_is <= 1'b0;
         pscale <= 18'sd0;
     end else begin
-        en_n = empty; top_n = top; p_set = 17'd0; p_clr = 17'd0; t_set = {NT{1'b0}}; t_clr = {NT{1'b0}};
+        if (fx_v) begin fip <= x_ip; fcs <= x_cs; fop <= x_op; if (fx_m) begin fdp <= x_dp; fds <= x_ds; end end
+        fx_v <= disp && !a_ctrl;
+        fx_m <= a_op[7:6] != 2'b11;
+        rms_bad = 1'b0; en_n = empty; top_n = top; p_set = 17'd0; p_clr = 17'd0; t_set = {NT{1'b0}}; t_clr = {NT{1'b0}};
         f_or = 6'd0;
 
         // ---------------------------------------------------------------- ACC
@@ -727,12 +802,7 @@ always @(posedge clk) begin
             out_skip <= 1'b0;
         end else if (a_v && a_load && a_nin != a_n && din_valid) begin
             if (a_nin < 5'd7) pb[a_nin[2:0]] <= a_wm[a_nin] ? { 16'd0, din[15:0] } : din;
-            else begin : img_in
-                reg [5:0] h, h1;
-                h = { a_nin, 1'b0 } - 6'd14; h1 = h + 6'd1;
-                img_we[h % 5] <= 1'b1; img_wa[h % 5] <= h / 5; img_wd[h % 5] <= din[15:0];
-                img_we[h1 % 5] <= 1'b1; img_wa[h1 % 5] <= h1 / 5; img_wd[h1 % 5] <= din[31:16];
-            end
+            else begin img_we[ih % 5] <= 1'b1; img_we[ih1 % 5] <= 1'b1; end
             a_nin <= a_nin + 5'd1;
         end
 
@@ -776,7 +846,7 @@ always @(posedge clk) begin
             if (wt_dpn != 2'd0 && w_ok) begin
                 en_n[top] = 1'b1;
                 if (wt_dpn == 2'd2) en_n[top + 3'd1] = 1'b1;
-                top_n = top + { 1'b0, wt_dpn };
+                top_n = top + { 1'b0, wt_dpn }; rms_bad = 1'b1;
             end
         end
 
@@ -909,32 +979,36 @@ always @(posedge clk) begin
         end
 
         // ---------------------------------------------------------------- S
+        // (sys100 P3) the pointers before the dispatched instruction: copied the clock after its dispatch (they hold the last
+        // one's then), without disp in front of 107 enables
+        disp_q <= disp;
+        // the memory operand, converted to the register format by its type (raw: m80, BCD, control words). (sys100 Q3) loaded the
+        // clock after the dispatch (disp was its 80 enables, -0.26 at 100 MHz): RD reads it a clock later still, the words that
+        // look at it before (raw formats) take mbs. The pieces but the first (pb0_q) stand still that long.
+        if (disp) mt_q <= a_mt;
+        if (disp_q) begin
+            case (mt_q)
+            3'd1:    mb <= cv32(pb0_q);
+            3'd2:    mb <= cv64({ pb[1], pb0_q });
+            3'd3:    mb <= { 16'h403E, { 48{ pb0_q[15] } }, pb0_q[15:0] };
+            3'd4:    mb <= { 16'h403E, { 32{ pb0_q[31] } }, pb0_q };
+            3'd5:    mb <= { 16'h403E, pb[1], pb0_q };
+            default: mb <= { pb[2][15:0], pb[1], pb0_q };
+            endcase
+        end
+        if (disp_q) begin k_fip <= fip; k_fcs <= fcs; k_fop <= fop; k_fdp <= fdp; k_fds <= fds; end
         if (!s_v) begin s_v <= 1'b1; s_pc <= IDLE_ADDR; end
         else if (s_go) s_pc <= ua;
         if (disp) begin
             if (!start) a_v <= 1'b0;
             c_op <= a_op; c_op16 <= a_op16; c_pm <= a_pm; c_n <= a_n; c_wm <= a_wm;
-            // the memory operand, converted to the register format by its type (raw: m80, BCD, control words)
-            case (a_mt)
-            3'd1:    mb <= cv32(pb[0]);
-            3'd2:    mb <= cv64({ pb[1], pb[0] });
-            3'd3:    mb <= { 16'h403E, { 48{ pb[0][15] } }, pb[0][15:0] };
-            3'd4:    mb <= { 16'h403E, { 32{ pb[0][31] } }, pb[0] };
-            3'd5:    mb <= { 16'h403E, pb[1], pb[0] };
-            default: mb <= { pb[2][15:0], pb[1], pb[0] };
-            endcase
             c_md  <= (a_op[10:8] == 3'd0 || a_op[10:8] == 3'd1) ? (pb[0][30:23] == 8'd0 && pb[0][22:0] != 23'd0) :
                      (pb[1][30:20] == 11'd0 && { pb[1][19:0], pb[0] } != 52'd0);
             c_msn <= (a_op[10:8] == 3'd0 || a_op[10:8] == 3'd1) ?
                          (pb[0][30:23] == 8'hFF && pb[0][22:0] != 23'd0 && !pb[0][22]) :
                          (pb[1][30:20] == 11'h7FF && { pb[1][19:0], pb[0] } != 52'd0 && !pb[1][19]);
-            k_fip <= fip; k_fdp <= fdp; k_fcs <= fcs; k_fds <= fds; k_fop <= fop;
             snapped <= 1'b0;
             cbusy <= a_ctrl;
-            if (!a_ctrl) begin
-                fip <= a_ip; fcs <= a_cs; fop <= a_op;
-                if (a_op[7:6] != 2'b11) begin fdp <= a_dp; fds <= a_ds; end
-            end
             if (a_op[7:6] != 2'b11 && (a_op[10:8] == 3'd1 || a_op[10:8] == 3'd5) && a_op[5:3] == 3'd4) acc_hold <= 1'b1;
         end else if (s_v && u_idle && !rd_v && !is_v) acc_hold <= 1'b0;
         if (!disp && s_v && u_idle) cbusy <= 1'b0;
@@ -947,6 +1021,24 @@ always @(posedge clk) begin
         if (s_go && u_snap) begin
             k_cw <= cw; k_flags <= flags; k_sf <= sf; k_c <= { c3, c2, c1, c0 }; k_top <= top; k_empty <= empty;
             snapped <= 1'b1;
+        end
+        // (sys100 P3) FNINIT's / FLDENV's pointers: these words read no register and check no stack mark, so their go does not
+        // need the pending bits (top -> rmap -> pend -> s_go -> the pointers' enables was -0.35 at 100 MHz)
+        if (env_go && u_rnf == RNF_FINIT) begin fip <= 32'd0; fdp <= 32'd0; fcs <= 16'd0; fds <= 16'd0; fop <= 11'd0; end
+        if (env_go && u_rnf == RNF_FLDENV) begin
+            if (c_pm) begin
+                fip <= c_op16 ? { 16'd0, pb[3][15:0] } : pb[3];
+                fcs <= pb[4][15:0];
+                if (!c_op16) fop <= pb[4][26:16];
+                fdp <= c_op16 ? { 16'd0, pb[5][15:0] } : pb[5];
+                fds <= pb[6][15:0];
+            end else if (c_op16) begin
+                fip <= { 12'd0, pb[4][15:12], pb[3][15:0] }; fop <= pb[4][10:0];
+                fdp <= { 12'd0, pb[6][15:12], pb[5][15:0] };
+            end else begin
+                fip <= { pb[4][27:12], pb[3][15:0] }; fop <= pb[4][10:0];
+                fdp <= { pb[6][27:12], pb[5][15:0] };
+            end
         end
         if (eff) begin
             // stack marks and top (deferred: the pops of an operation that may not write - serial mode)
@@ -962,32 +1054,18 @@ always @(posedge clk) begin
                 top_n = top + ((u_td == 2'd3) ? 3'd7 : { 1'b0, u_td });
             end
             if (u_rnf == RNF_XCH) begin rmap[ab0] <= sli; rmap[abi] <= sl0; end
-            if (u_rnf == RNF_FLDCW) cw <= mb[15:0];
+            if (u_rnf == RNF_FLDCW) cw <= mbs[15:0];
             if (u_rnf == RNF_FINIT) begin
                 cw <= 16'h037F; f_or = 6'd0; flags <= 6'd0; sf <= 1'b0; { c3, c2, c1, c0 } <= 4'd0;
-                top_n = 3'd0; en_n = 8'hFF;
-                fip <= 32'd0; fdp <= 32'd0; fcs <= 16'd0; fds <= 16'd0; fop <= 11'd0;
+                top_n = 3'd0; en_n = 8'hFF; rms_bad = 1'b1;
             end
             if (u_rnf == RNF_FCLEX) begin flags <= 6'd0; sf <= 1'b0; end
             if (u_rnf == RNF_FLDENV) begin
                 cw <= pb[0][15:0];
                 flags <= pb[1][5:0]; sf <= pb[1][6];
                 c0 <= pb[1][8]; c1 <= pb[1][9]; c2 <= pb[1][10]; c3 <= pb[1][14];
-                top_n = pb[1][13:11];
+                top_n = pb[1][13:11]; rms_bad = 1'b1;
                 for (i = 0; i < 8; i = i + 1) en_n[i] = pb[2][i*2 +: 2] == 2'd3;
-                if (c_pm) begin
-                    fip <= c_op16 ? { 16'd0, pb[3][15:0] } : pb[3];
-                    fcs <= pb[4][15:0];
-                    if (!c_op16) fop <= pb[4][26:16];
-                    fdp <= c_op16 ? { 16'd0, pb[5][15:0] } : pb[5];
-                    fds <= pb[6][15:0];
-                end else if (c_op16) begin
-                    fip <= { 12'd0, pb[4][15:12], pb[3][15:0] }; fop <= pb[4][10:0];
-                    fdp <= { 12'd0, pb[6][15:12], pb[5][15:0] };
-                end else begin
-                    fip <= { pb[4][27:12], pb[3][15:0] }; fop <= pb[4][10:0];
-                    fdp <= { pb[6][27:12], pb[5][15:0] };
-                end
                 c1_own_v <= 1'b0; cc_own_v <= 1'b0;
             end
             f_or = f_or | u_setf[5:0];
@@ -1020,7 +1098,7 @@ always @(posedge clk) begin
                 outing <= 1'b1; nout <= 5'd0; o_n <= c_n; o_wm <= c_wm; sbusy <= 1'b0;
             end
             if (u_ex) begin
-                t_set[tg] = 1'b1; tab[tg] <= u_tab; tg <= tg + 1'b1;
+                t_set[tg] = 1'b1; tg <= tg + 1'b1;
             end
             if (u_ex && fd[5]) p_set[fd[4:0]] = 1'b1;     // (a move: no pending bit - RD's bypass covers it)
         end
@@ -1037,6 +1115,20 @@ always @(posedge clk) begin
         end
 
         empty <= en_n; top <= top_n;
+        if (!rms_ok) begin
+            for (i = 0; i < 8; i = i + 1) rms[i] <= rmap[top + i[2:0]];
+            if (eff && (u_rnf == RNF_XCH || u_td != 2'd0)) rms_bad = 1'b1;
+        end else if (eff) begin
+            if (u_rnf == RNF_XCH) begin rms[0] <= rms[c_op[2:0]]; rms[c_op[2:0]] <= rms[0]; end
+            else if (!u_defer) for (i = 0; i < 8; i = i + 1)
+                case (u_td)
+                2'd1: rms[i] <= rms[(i + 1) & 7];
+                2'd2: rms[i] <= rms[(i + 2) & 7];
+                2'd3: rms[i] <= rms[(i + 7) & 7];
+                default: ;
+                endcase
+        end
+        rms_ok <= !(rms_bad || (abort && snapped));
         if (!(eff && (u_rnf == RNF_FINIT || u_rnf == RNF_FCLEX || u_rnf == RNF_FLDENV))) flags <= flags | f_or;
         pend <= (pend & ~p_clr) | p_set;
         tbusy <= (tbusy & ~t_clr) | t_set;
@@ -1054,9 +1146,19 @@ always @(posedge clk) begin
             if (snapped) begin
                 cw <= k_cw; flags <= k_flags; sf <= k_sf; { c3, c2, c1, c0 } <= k_c; top <= k_top; empty <= k_empty;
             end
-            if (!a_v) begin fip <= k_fip; fdp <= k_fdp; fcs <= k_fcs; fds <= k_fds; fop <= k_fop; end
+            if (!a_v) begin
+                if (disp_q) begin fip <= fip; fdp <= fdp; fcs <= fcs; fds <= fds; fop <= fop; end
+                else begin fip <= k_fip; fdp <= k_fdp; fcs <= k_fcs; fds <= k_fds; fop <= k_fop; end
+            end
         end
     end
+end
+
+// (F3) the copies of the ACC registers; (F4) the tag table's entry for the next tag, written while that tag is free (the
+// word that takes it is the last one written: s_go needs !tbusy[tg])
+always @(posedge clk) begin
+    x_ip <= a_ip; x_dp <= a_dp; x_cs <= a_cs; x_ds <= a_ds; x_op <= a_op;
+    if (!tbusy[tg]) tab[tg] <= u_tab;
 end
 
 // synthesis translate_off

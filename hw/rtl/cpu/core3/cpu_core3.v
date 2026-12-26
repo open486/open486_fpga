@@ -23,6 +23,9 @@ module cpu_core3(
     input   [7:0]       interrupt_vector,
     output              interrupt_done,
     output              shutdown,
+`ifdef PROFILE_WHY
+    output      [4:0]   dbg_why,            // (PROFILE_WHY) c3_why's code for the cycle
+`endif
     output      [31:0]  dbg_linear_ip,
     output              dbg_if,
     output              dbg_user,
@@ -41,6 +44,11 @@ module cpu_core3(
     input               avm_waitrequest,
     input               avm_readdatavalid,
     input       [31:0]  avm_readdata,
+    input               avm_line_v,         // (line) the whole line of this read, before its beats
+    input       [127:0] avm_line,
+    input               snp_v,              // (snoop) a DMA write went to memory: c3_mem
+    input       [31:0]  snp_a,
+    output              snp_busy,
     output              fpu_irq13,
     output  [15:0]      avalon_io_address,
     output  [3:0]       avalon_io_byteenable,
@@ -92,7 +100,7 @@ wire        mp_ucw;     // (vga)
 wire        mp_req, mp_wr, mp_rmw, mp_sys, mp_trmw, mp_tsys, mp_acc, mp_ld_done, mp_ld_slow, dcache_busy;
 // ---- build step 3 (memory side): paging, self-modifying code ----
 wire [19:0] mp_pa2, wl_pg, wl_pg2, w_spa, w_spa2, wk_pa, wk_pa2;
-wire        wl_ok, wl_smc, wk_req, wk_wr, wk_code, wk_two, wk_done, wk_flt, tlbinv, cacheinv, smc_rs, blk_w;
+wire        wl_ok, wl_smc, st_smc, wk_req, wk_wr, wk_code, wk_two, wk_done, wk_flt, tlbinv, cacheinv, smc_rs, blk_w;
 wire        ev_go, ev_pend, ev_herr, ev_soft, ev_intn, ubr_go, ubr_t, tr32;
 wire [9:0]  ubr_a, rsu_a;
 wire        rsu, rsu_now, w_sys;
@@ -159,15 +167,24 @@ wire [63:0]  dg_fx;                         // (snapshot) c3_mem's fetch limit /
 wire [31:0]  dg_sq, dg_wst;
 wire [127:0] dg_fp;
 `endif
+`ifdef PROFILE_WHY
+wire [1:0]  why_m;
+wire        why_c, why_cf, why_ld, why_sl, why_p2;
+wire [3:0]  wwy;
+`endif
 c3_mem mem(
 `ifdef DEBUG_SNAP
     .dg_mst(dg_mst), .dg_fx(dg_fx),
+`endif
+    
+`ifdef PROFILE_WHY
+    .why_m(why_m), .why_c(why_c),
 `endif
     .clk(clk), .rst_n(rst_n), .cr0(cr0), .cr3(cr3), .cpl3(cpl3), .flush(flush),
     .req(mp_req), .wr(mp_wr), .addr(mp_addr), .len(mp_len), .wdata(mp_wdata), .rmw(mp_rmw), .sys(mp_sys), .tla(mp_tla), .trmw(mp_trmw), .tsys(mp_tsys), .ucw(mp_ucw), .wl_sys(e_u[`U_SYS]), .wk_sys(w_sys), .pa2(mp_pa2),
     .acc(mp_acc), .ld_done(mp_ld_done), .ld_slow(mp_ld_slow), .ld_data(mp_ld_data), .busy(dcache_busy),
     .wl_sel(e_st), .wl_go(e_go), .wl_lin(e_lin), .wl_len(e_u[`U_MLEN]), .wl_nxt(e_u[`U_NXT]),
-    .wl_ok(wl_ok), .wl_pg(wl_pg), .wl_pg2(wl_pg2), .wl_smc(wl_smc),
+    .wl_ok(wl_ok), .wl_pg(wl_pg), .wl_pg2(wl_pg2), .wl_smc(wl_smc), .st_smc(st_smc),
     .wk_req(wk_req), .wk_wr(wk_wr), .wk_code(wk_code), .wk_two(wk_two), .wk_lin(wk_lin),
     .wk_done(wk_done), .wk_flt(wk_flt), .wk_cr2(wk_cr2), .wk_err(wk_err), .wk_pa(wk_pa), .wk_pa2(wk_pa2),
     .tlb_flush(tlbflushall), .tlb_inv(tlbinv), .tlb_inv_a(tlbinv_a), .cache_inv(cacheinv), .smc_rs(smc_rs), .sq_empty(sq_n == 3'd0), .st_push(sq_push), .st_pg(w_spa), .st_pg2(w_spa2),
@@ -176,7 +193,8 @@ c3_mem mem(
     .pf_accept(pf_accept), .pf_data(pf_data), .pf_empty(pf_empty),
     .avm_address(avm_address), .avm_writedata(avm_writedata), .avm_byteenable(avm_byteenable), .avm_burstcount(avm_burstcount),
     .avm_write(m_awr), .avm_read(m_ard), .avm_waitrequest(avm_waitrequest || j_bg), .avm_readdatavalid(avm_readdatavalid),
-    .avm_readdata(avm_readdata)
+    .avm_readdata(avm_readdata), .avm_line_v(avm_line_v), .avm_line(avm_line),
+    .snp_v(snp_v), .snp_a(snp_a), .snp_busy(snp_busy)
 );
 
 //==============================================================================================================
@@ -241,7 +259,11 @@ wire [31:0] wr_val, sp_val, fl_val;
 wire [`UW-1:0] a1_u;
 wire [31:0] a1_lin, a1_res, a1_spv, a1_va, a1_vb;
 wire        a1_rok;
-c3_agu agu(.clk(clk), .rst_n(rst_n), .flush(flush), .q_head(q_head), .q_any(q_any), .q_pop(q_pop),
+c3_agu agu(
+`ifdef PROFILE_WHY
+           .why_p2(why_p2),
+`endif
+           .clk(clk), .rst_n(rst_n), .flush(flush), .q_head(q_head), .q_any(q_any), .q_pop(q_pop),
            .hold_a1(hold_a1), .hold_a2(hold_a2), .hold_m(hold_m), .hold_e(hold_e), .hold_w(hold_w), .own_a1(own_a1), .a1_v(a1_v),
            .gpr(gpr), .wr_en(wr_en), .wr_idx(wr_idx), .wr_val(wr_val), .sp_en(sp_en), .sp_idx(sp_idx), .sp_val(sp_val),
            .s_a2(s_a2), .s_m(s_m), .s_e(s_e), .s_w(s_w),
@@ -260,6 +282,9 @@ wire [2:0]  w_slen;
 wire [`UW-1:0] m_u;
 wire [63:0] me_data;
 c3_dmem dmem(
+`ifdef PROFILE_WHY
+             .why_cf(why_cf),
+`endif
 `ifdef DEBUG_SNAP
              .dg_sq(dg_sq),
 `endif
@@ -269,7 +294,7 @@ c3_dmem dmem(
              .s_w(s_w), .w_st(w_st), .w_sc(w_sc), .w_lin(w_lin), .w_sd(w_sd), .w_sdok(w_sdok), .sq_fill(sq_fill), .sq_fskip(sq_fskip), .sq_fdat(sq_fdat), .sq_pend(sq_pend), .w_slen(w_slen), .sq_push(sq_push), .w_spa(w_spa), .w_spa2(w_spa2),
              .e_st(e_st), .io_ew(w_out || (e_v && e_u[`U_CLS] == `C_OUT)), .e_sc(e_sc), .e_wait(e_wait),
              .m_go(m_go), .m_u(m_u), .m_lin(m_lin), .m_res(m_res), .m_spv(m_spv), .m_rok(m_rok), .me_va(me_va), .me_vb(me_vb), .m_sc(m_sc),
-             .me_pend(me_pend), .me_use(me_use), .me_have(me_have), .me_slow(me_slow), .me_fe(me_fe), .me_ff(me_ff), .me_fsh(me_fsh), .me_data(me_data), .sq_n(sq_n),
+             .me_pend(me_pend), .me_use(me_use), .me_have(me_have), .me_slow(me_slow), .me_fe(me_fe), .me_ff(me_ff), .me_fsh(me_fsh), .me_data(me_data), .sq_n(sq_n), .descs(descs), .pe(cr0[0]), .vm(eflags[17]), .e_lim(e_lim), .e_lss(e_lss),
              .mp_req(mp_req), .mp_wr(mp_wr), .mp_addr(mp_addr), .mp_len(mp_len), .mp_wdata(mp_wdata), .mp_pa2(mp_pa2), .mp_rmw(mp_rmw), .mp_sys(mp_sys), .mp_tla(mp_tla), .mp_trmw(mp_trmw), .mp_tsys(mp_tsys),
              .mp_la(mp_la), .mp_la_len(mp_la_len), .mp_sa(mp_sa), .mp_sa_len(mp_sa_len),
              .mp_ucw(mp_ucw), .mp_acc(mp_acc), .mp_ld_done(mp_ld_done), .mp_ld_slow(mp_ld_slow), .mp_ld_data(mp_ld_data));
@@ -279,12 +304,17 @@ wire        x_taken, x_exc, x_rd;
 wire [31:0] x_rdt;
 wire [25:0] x_ev;
 wire        x_nost;
+wire        e_lim, e_lss;                  // (seglim) E's access is outside its segment
 wire [31:0] ef_ck;
 wire [31:0] e_spv, x_res, x_sd, x_tgt, x_x;
 wire [31:0] x_fl;
 wire [15:0] x_y;
 wire [63:0] x_ld;
-c3_exec exec(.clk(clk), .rst_n(rst_n), .flush(flush),
+c3_exec exec(
+`ifdef PROFILE_WHY
+             .why_ld(why_ld), .why_sl(why_sl),
+`endif
+             .clk(clk), .rst_n(rst_n), .flush(flush),
              .m_go(m_go), .m_u(m_u), .m_lin(m_lin), .m_res(m_res), .m_spv(m_spv), .me_va(me_va), .me_vb(me_vb), .m_rok(m_rok), .m_sc(m_sc),
              .me_pend(me_pend), .me_use(me_use), .me_have(me_have), .me_data(me_data), .me_slow(me_slow), .me_fe(me_fe), .me_ff(me_ff), .me_fsh(me_fsh), .w_sd(w_sd),
              .hold_e(hold_e), .own_e(own_e), .e_v(e_v), .e_go(e_go), .s_e(s_e), .e_st(e_st), .e_sc(e_sc), .e_wait(e_wait),
@@ -311,9 +341,13 @@ wire [31:0] dg_re, dg_rx;
 `endif
 wire [15:0] sg_sel;
 wire [63:0] sg_desc;
-c3_commit commit(.clk(clk), .rst_n(rst_n),
+c3_commit commit(
+`ifdef PROFILE_WHY
+                 .wwy(wwy), .sq_pnd0(sq_pend),
+`endif
+                 .clk(clk), .rst_n(rst_n),
                  .e_go(e_go), .e_u(e_u), .x_res(x_res), .x_sd(x_sd), .x_tgt(x_tgt), .x_x(x_x), .e_lin(e_lin), .e_spv(e_spv),
-                 .x_fl(x_fl), .x_taken(x_taken), .x_rd(x_rd), .x_rdt(x_rdt), .x_exc(x_exc),
+                 .x_fl(x_fl), .x_taken(x_taken), .x_rd(x_rd), .x_rdt(x_rdt), .x_exc(x_exc), .x_lim(e_lim), .x_lss(e_lss),
                  .bt_v(bt_v), .bt_tk(bt_tk), .bt_typ(bt_typ), .bt_nxt(bt_nxt), .bt_tgt(bt_tgt), .x_ev(x_ev), .x_nost(x_nost), .x_y(x_y), .x_ld(x_ld), .e_sc(e_sc), .e_slow(e_slow),
                  .own_w(own_w), .ckpt(ckpt), .undo(undo), .rsu_now(rsu_now), .w_sys(w_sys), .rsu(rsu), .rsu_a(rsu_a), .blk_w(blk_w), .w_v(w_v), .s_w(s_w),
                  .sq_n(sq_n), .w_st(w_st), .w_out(w_out), .w_sc(w_sc), .w_lin(w_lin), .w_sd(w_sd), .w_slen(w_slen), .sq_push(sq_push),
@@ -323,7 +357,7 @@ c3_commit commit(.clk(clk), .rst_n(rst_n),
                  .eip(eip), .cr0(cr0), .cr2(cr2), .cr3(cr3), .gdtr_base(gdtr_base), .idtr_base(idtr_base),
                  .gdtr_limit(gdtr_limit), .idtr_limit(idtr_limit), .halted(halted), .rt(rt), .flush(flush), .rs_eip(rs_eip), .rs_dfw(rs_dfw), .w_df(w_df),
                  .tlbflushall(tlbflushall),
-                 .wl_ok(wl_ok), .wl_pg(wl_pg), .wl_pg2(wl_pg2), .wl_smc(wl_smc), .w_spa(w_spa), .w_spa2(w_spa2),
+                 .wl_ok(wl_ok), .wl_pg(wl_pg), .wl_pg2(wl_pg2), .wl_smc(wl_smc), .st_smc(st_smc), .w_spa(w_spa), .w_spa2(w_spa2),
                  .wk_req(wk_req), .wk_wr(wk_wr), .wk_code(wk_code), .wk_two(wk_two), .wk_lin(wk_lin),
                  .wk_done(wk_done), .wk_flt(wk_flt), .wk_cr2(wk_cr2), .wk_err(wk_err), .wk_pa(wk_pa), .wk_pa2(wk_pa2),
                  .tlbinv(tlbinv), .cacheinv(cacheinv), .tlbinv_a(tlbinv_a), .smc_rs(smc_rs),
@@ -352,6 +386,17 @@ c3_regs regs(.clk(clk), .rst_n(rst_n), .wr_en(wr_en), .wr_idx(wr_idx), .wr_val(w
              .fl_en(fl_en), .fl_val(fl_val), .ckpt(ckpt), .undo(undo), .segnull(segnull), .sg_en(sg_en), .sg_idx(sg_idx), .sg_sel(sg_sel),
              .sg_desc(sg_desc), .gpr(gpr), .sels(sels), .descs(descs), .eflags(eflags), .ef_ck(ef_ck));
 
+`ifdef PROFILE_WHY
+c3_why whyi(.clk(clk), .rst_n(rst_n), .flush(flush), .fe_rs(fe_rs), .halted(halted),
+            .hold_a1(hold_a1), .hold_a2(hold_a2), .hold_m(hold_m), .hold_e(hold_e),
+            .a1_v(a1_v), .a2_v(a2_v), .m_v(m_v), .e_v(e_v), .w_v(w_v),
+            .own_a1(own_a1), .own_a2(own_a2), .own_m(own_m), .own_e(own_e), .own_w(own_w),
+            .q_any(q_any), .fcnt(fcnt), .mispred(e_go && x_rd && ~e_slow && ~e_lim), .e_ldw(why_ld), .e_slw(why_sl), .m_cf(why_cf), .a1_ph2(why_p2),
+            .sq_pend(sq_pend), .mst(why_m), .cmiss(why_c), .wwy(wwy), .why(dbg_why));
+// synthesis translate_off
+always @(posedge clk) whyi.dump <= avalon_io_write && ~avalon_io_waitrequest && avalon_io_address == 16'h0080;
+// synthesis translate_on
+`endif
 assign code_idle = d_idle && ~a1_v && ~a2_v && ~m_v && ~e_v && ~w_v;
 
 //==============================================================================================================

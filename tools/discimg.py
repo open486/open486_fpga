@@ -298,7 +298,7 @@ def from_chd(path, name):
 
 
 def open_disc(path):
-    """The Disc for an image file (.iso / .cue / .chd); DiscError with a message for anything else."""
+    """The Disc for an image file (.iso / .cue / .chd, or a floppy's .img / .ima); DiscError with a message for anything else."""
     if not os.path.isfile(path):
         raise DiscError('%s: no such file' % path)
     base, ext = os.path.splitext(os.path.basename(path))
@@ -309,8 +309,9 @@ def open_disc(path):
         return from_chd(path, base + '.iso')
     if ext == '.bin':
         raise DiscError('%s: give the .cue sheet that goes with it' % os.path.basename(path))
-    notes = [] if ext == '.iso' else ['note: %s does not end in .iso; the BIOS lists only .iso files'
-                                       % os.path.basename(path)]
+    # (.img / .ima: a floppy disk for drive A:, copied as it is)
+    notes = [] if ext in ('.iso', '.img', '.ima') else ['note: %s: the BIOS lists only .iso discs and .img / .ima floppies'
+                                                        % os.path.basename(path)]
     return Disc(os.path.basename(path), os.path.getsize(path), file_chunks(path), notes)
 
 

@@ -101,15 +101,15 @@
 `define UE_IOCOUTS    10'd609
 `define UE_IOCREPOUTS 10'd618
 `define UE_TSW        10'd627
-`define UE_ARPLR      10'd772
-`define UE_ARPLM      10'd773
-`define UE_SGDT       10'd776
-`define UE_SIDT       10'd778
+`define UE_ARPLR      10'd773
+`define UE_ARPLM      10'd774
+`define UE_SGDT       10'd777
+`define UE_SIDT       10'd779
 `ifdef CPU586
-`define UE_RDTSC      10'd780
-`define UE_RDMSR      10'd783
-`define UE_WRMSR      10'd786
-`define UE_CX8        10'd789
+`define UE_RDTSC      10'd781
+`define UE_RDMSR      10'd784
+`define UE_WRMSR      10'd787
+`define UE_CX8        10'd790
 `endif
 `define UF_CLS   5:0
 `define UF_OP    10:6

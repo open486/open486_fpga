@@ -18,6 +18,7 @@ module vga_mem_mux (
     input       [31:0]  a_writedata,
     output              a_waitrequest,
     output              a_readdatavalid,
+    output              a_own,                  // (line) the outstanding read is a's
 
     input       [31:0]  b_address,
     input       [3:0]   b_byteenable,
@@ -61,6 +62,7 @@ assign a_waitrequest = gnt_b  || s_waitrequest;
 assign b_waitrequest = !gnt_b || s_waitrequest;
 assign a_readdatavalid = s_readdatavalid && !rd_b;
 assign b_readdatavalid = s_readdatavalid &&  rd_b;
+assign a_own           = !rd_b;
 
 wire acc = (s_read || s_write) && !s_waitrequest;
 always @(posedge clk) begin

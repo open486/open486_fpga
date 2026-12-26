@@ -76,6 +76,11 @@ module pc_peripherals #(
     input               dma_avm_waitrequest,
     input               dma_avm_readdatavalid,
     input       [7:0]   dma_avm_readdata,
+    input               fd_dma_req,             // DMA channel 2 and IRQ 6: the floppy controller (fdc.v)
+    output              fd_dma_ack,
+    output              fd_dma_tc,
+    input       [7:0]   fd_dma_writedata,
+    input               irq_fdc,
     input               sb_dma_req,
     output              sb_dma_ack,
     output      [7:0]   sb_dma_readdata,
@@ -160,7 +165,7 @@ end
 wire irq_pit, irq_rtc, irq_keyb, irq_mouse;
 
 wire [47:0] pic_state;
-assign irq_lines = { 1'b0, irq_ide, irq_fpu, irq_mouse, 3'd0, irq_rtc, 2'd0, irq_sb, 1'b0, irq_net, 1'b0, irq_keyb, irq_pit };
+assign irq_lines = { 1'b0, irq_ide, irq_fpu, irq_mouse, 3'd0, irq_rtc, 1'b0, irq_fdc, irq_sb, 1'b0, irq_net, 1'b0, irq_keyb, irq_pit };
 generate if (PIC != 0) begin : g_pic
 pic_pair pic_inst (
     .clk(clk), .rst_n(rst_n),
@@ -222,6 +227,7 @@ dma8237 dma_inst (
     .b_waitrequest(dma_avm_waitrequest), .b_readdatavalid(dma_avm_readdatavalid), .b_readdata(dma_avm_readdata),
     .w_address(dw_avm_address), .w_read(dw_avm_read), .w_write(dw_avm_write), .w_writedata(dw_avm_writedata),
     .w_waitrequest(dw_avm_waitrequest), .w_readdatavalid(dw_avm_readdatavalid), .w_readdata(dw_avm_readdata),
+    .dreq2(fd_dma_req), .dack2(fd_dma_ack), .dtc2(fd_dma_tc), .dev_data2(fd_dma_writedata),
     .dreq1(sb_dma_req), .dack1(sb_dma_ack), .dack_data8(sb_dma_readdata), .dev_data8(sb_dma_writedata),
     .dreq5(sb_dma16_req), .dack5(sb_dma16_ack), .dack_data16(sb_dma16_readdata), .dev_data16(sb_dma16_writedata)
 );

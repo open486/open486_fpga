@@ -11,14 +11,25 @@
 `define IB 6
 `endif
 module tb_bridge_l2;
-reg clk = 0, ui_clk = 0, rst_n = 0, ui_rst = 1;
+reg clk = 0, rst_n = 0, ui_rst = 1;
 always #5.2 clk = ~clk;                          // ~96 MHz
+`ifdef DDR1CLK
+wire ui_clk = clk;
+`else
+reg ui_clk = 0;
 always #3.3 ui_clk = ~ui_clk;
+`endif
 localparam ML = 1024;                            // lines of memory used (16 KB), addresses wrap into it
 reg [127:0] mem [0:ML-1];                        // the MIG's memory
 reg [7:0]   refm [0:ML*16-1];                    // the reference (system side)
 integer i, errors = 0, reads = 0, writes = 0, rbeats = 0, nhit = 0, nmiss = 0;
-reg [31:0] rnd = 32'h1234_5679;
+`ifndef SEED
+`define SEED 0
+`endif
+`ifndef PF
+`define PF 1
+`endif
+reg [31:0] rnd = 32'h1234_5679 + 32'h9E37_79B9 * `SEED;
 function [31:0] xs(input [31:0] x); begin x = x ^ (x << 13); x = x ^ (x >> 17); xs = x ^ (x << 5); end endfunction
 
 reg  [31:0] address = 0, writedata = 0;
@@ -32,7 +43,7 @@ wire [127:0] app_wdf_data; wire [15:0] app_wdf_mask;
 reg  app_rdy = 0, app_wdf_rdy = 0, app_rd_data_valid = 0;
 reg  [127:0] app_rd_data = 0;
 
-ddr3_bridge #(.L2(1), .L2_IDX_BITS(`IB)) dut (.clk(clk), .rst_n(rst_n), .wc_en(1'b1),
+ddr3_bridge #(.L2(1), .L2_IDX_BITS(`IB), .PF(`PF)) dut (.clk(clk), .rst_n(rst_n), .wc_en(1'b1),
     .address(address), .byteenable(byteenable), .read(read), .write(write), .writedata(writedata),
     .burstcount(burstcount), .waitrequest(waitrequest), .readdatavalid(readdatavalid), .readdata(readdata),
     .ui_clk(ui_clk), .ui_rst(ui_rst), .app_addr(app_addr), .app_cmd(app_cmd), .app_en(app_en), .app_rdy(app_rdy),
@@ -92,7 +103,12 @@ function [31:0] rdw(input [31:0] a);
     rdw = { refm[(a + 3) % (ML*16)], refm[(a + 2) % (ML*16)], refm[(a + 1) % (ML*16)], refm[a % (ML*16)] };
 endfunction
 
-integer op, nb, k, kk, hot;
+integer op, nb, k, kk, hot, seq = 0; reg [31:0] sq = 0;
+integer c_iss = 0, c_inj = 0, c_bad = 0, c_same = 0, c_force = 0;
+always @(posedge clk) if (rst_n) begin
+    c_iss = c_iss + dut.pf_push; c_inj = c_inj + dut.pf_inj; c_bad = c_bad + (dut.w2_fill && dut.pf_bad); c_force = c_force + (dut.w2_v && dut.w2_conf);
+    c_same = c_same + (dut.state == 9 && !dut.l2_same && dut.pf_same);
+end
 reg [31:0] a;
 initial begin
     for (i = 0; i < ML; i = i + 1) begin
@@ -111,6 +127,12 @@ initial begin
         a = a % (ML*16);
         rnd = xs(rnd);
         nb = (rnd[3:2] == 0) ? 1 + rnd[5:4] : 1;
+        // runs of whole lines in order, with single writes to the line just ahead mixed in
+        if (seq == 0 && rnd[12:8] == 0) begin seq = 4 + rnd[17:13]; sq = a & 32'hFFFFFFF0; end
+        if (seq != 0) begin
+            if (rnd[19:18] == 0) begin a = (sq + 16 * rnd[20] + 4 * rnd[22:21]) % (ML*16); nb = 1; rnd[0] = 0; end
+            else begin a = sq; nb = 4; rnd[0] = 1; sq = (sq + 16) % (ML*16); seq = seq - 1; end
+        end
         @(negedge clk);
         address = a; burstcount = nb;
         if (rnd[0]) begin                         // read
@@ -135,6 +157,7 @@ initial begin
     end
     repeat (200) @(negedge clk);
     $display("reads %0d (%0d beats), writes %0d, L2 hits %0d misses %0d, errors %0d", reads, rbeats, writes, nhit, nmiss, errors);
+    $display("fetch ahead: asked %0d, filled %0d (dropped %0d), taken over %0d, write right behind a fill %0d", c_iss, c_inj, c_bad, c_same, c_force);
     if (errors == 0 && nhit > 1000 && nmiss > 1000) $display("tb_bridge_l2: PASS");
     else $display("tb_bridge_l2: FAIL (%0d)", errors);
     $finish;

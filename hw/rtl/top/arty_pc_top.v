@@ -262,8 +262,14 @@ BUFG bufg_sys (.I(clk_sys_unbuf), .O(clk_sys));
 `ifndef CPU_DDIV
 `define CPU_DDIV 1
 `endif
+// DDR1CLK (with SYS100 and DDR3_LITE): no PLL here - the CPU, the devices and the DDR3 controller run on one clock, the
+// controller's own 100 MHz (LiteDRAM's PLL: its phase to the DDR3 pins' clocks is fixed there); clk_cpu below, "DDR3".
 wire clk_cpu, clk_fpu, locked_c;
 `ifdef CORE3
+`ifdef DDR1CLK
+assign clk_sys = clk_cpu;
+assign clk_fpu = clk_cpu;
+`else
 wire clk_cfb, clk_cpu_unbuf, clk_fpu_unbuf;
 PLLE2_BASE #(
     .CLKIN1_PERIOD  (10.0),
@@ -284,6 +290,7 @@ assign clk_sys = clk_cpu;
 BUFG bufg_fpu (.I(clk_fpu_unbuf), .O(clk_fpu));
 `else
 assign clk_fpu = clk_cpu;                       // (docs/CORE3_FPU.md) fpu3 runs on the CPU's clock
+`endif
 `endif
 `else
 assign clk_cpu  = clk_sys;
@@ -407,6 +414,10 @@ litedram_core ddr_lite (.clk(clk100_v), .rst(1'b0), .pll_locked(lite_pll_locked)
     .wb_ctrl_adr(lwb_adr), .wb_ctrl_dat_w(lwb_dat_w), .wb_ctrl_dat_r(lwb_dat_r), .wb_ctrl_sel(lwb_sel), .wb_ctrl_cyc(lwb_cyc),
     .wb_ctrl_stb(lwb_stb), .wb_ctrl_ack(lwb_ack), .wb_ctrl_we(lwb_we), .wb_ctrl_cti(3'd0), .wb_ctrl_bte(2'd0), .wb_ctrl_err());
 assign calib_done = lite_done;
+`ifdef DDR1CLK
+assign clk_cpu  = ui_clk;
+assign locked_c = lite_pll_locked;
+`endif
 wire soc_uart_tx;
 assign uart_tx = cal_uart_busy ? cal_uart_tx : soc_uart_tx;   // (the UART is ddr3_lite_init's until it has printed)
 wire _ddr_unused = &{ 1'b0, app_wdf_end, clk200, lite_ok, lite_pll_locked, lite_init_done, lite_init_error, lwb_dat_r, 1'b0 };
@@ -714,13 +725,16 @@ assign led0_g = sb_led_a && rgb_pwm == 4'd0;
 assign led0_b = sb_led_s && rgb_pwm == 4'd0;
 
 // RGB LD1-LD3: text mode, disk read, disk write (disk accesses stretched to ~40 ms)
-reg  [20:0] rd_led, wr_led;
+reg  [19:0] dl_div = 20'd0;
+reg         dl_tk = 1'b0;
+reg  [1:0]  rd_led = 2'd0, wr_led = 2'd0;
 always @(posedge clk_sys) begin
-    rd_led <= disk_rd ? 21'h1FFFFF : (rd_led != 21'd0 ? rd_led - 21'd1 : 21'd0);
-    wr_led <= disk_wr ? 21'h1FFFFF : (wr_led != 21'd0 ? wr_led - 21'd1 : 21'd0);
+    { dl_tk, dl_div } <= dl_div + 21'd1;
+    if (disk_rd) rd_led <= 2'd3; else if (dl_tk && rd_led != 2'd0) rd_led <= rd_led - 2'd1;
+    if (disk_wr) wr_led <= 2'd3; else if (dl_tk && wr_led != 2'd0) wr_led <= wr_led - 2'd1;
 end
 assign led1_b = text_mode && rgb_pwm == 4'd0;
-assign led2_g = rd_led != 21'd0 && rgb_pwm == 4'd0;
-assign led3_r = wr_led != 21'd0 && rgb_pwm == 4'd0;
+assign led2_g = rd_led != 2'd0 && rgb_pwm == 4'd0;
+assign led3_r = wr_led != 2'd0 && rgb_pwm == 4'd0;
 
 endmodule

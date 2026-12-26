@@ -10,9 +10,9 @@ reg clk = 0; always #10 clk = ~clk;
 reg rst_n = 0, enable = 0;
 reg [15:0] a = 0; reg [3:0] be = 0; reg rd = 0, wr = 0; reg [31:0] wd = 0;
 wire [15:0] q; wire ok, cs, sck, mosi, miso;
-reg hw_req = 0; reg [7:0] hw_flags = 0; reg [15:0] hw_ncrc = 0; reg [31:0] hw_size = 0;
+reg hw_fd = 0; reg hw_req = 0; reg [7:0] hw_flags = 0; reg [15:0] hw_ncrc = 0; reg [31:0] hw_size = 0;
 flash_nv dut(.clk(clk), .rst_n(rst_n), .io_address(a), .io_byteenable(be), .io_read(rd), .io_write(wr), .io_writedata(wd),
-    .rdata(q), .idle_ok(ok), .enable(enable), .hw_req(hw_req), .hw_flags(hw_flags), .hw_ncrc(hw_ncrc), .hw_size(hw_size),
+    .rdata(q), .idle_ok(ok), .enable(enable), .hw_req(hw_req), .hw_fd(hw_fd), .hw_flags(hw_flags), .hw_ncrc(hw_ncrc), .hw_size(hw_size),
     .spi_cs_n(cs), .spi_sck(sck), .spi_mosi(mosi), .spi_miso(miso));
 spi_flash_model fl(.cs_n(cs), .sck(sck), .mosi(mosi), .miso(miso));
 
@@ -79,10 +79,11 @@ task hwrq(input [7:0] f, input [15:0] c, input [31:0] z);
 endtask
 reg [7:0] rec [0:15];
 reg [15:0] crc;
+reg [7:0] rtype = 3;
 task hwrec(input b, input [7:0] slot, input [15:0] seq, input [7:0] f, input [15:0] c, input [31:0] z, input [8*40:1] what);
     integer m, n, bad;
     begin
-        rec[0] = 8'h56; rec[1] = 8'h53; rec[2] = 3; rec[3] = f; rec[4] = seq[7:0]; rec[5] = seq[15:8];
+        rec[0] = 8'h56; rec[1] = 8'h53; rec[2] = rtype; rec[3] = f; rec[4] = seq[7:0]; rec[5] = seq[15:8];
         rec[6] = c[7:0]; rec[7] = c[15:8]; rec[8] = z[7:0]; rec[9] = z[15:8]; rec[10] = z[23:16]; rec[11] = z[31:24];
         rec[12] = 1; rec[13] = 0;
         crc = 16'hFFFF;
@@ -198,6 +199,12 @@ initial begin
     hwrq(8'h01, 16'hA5A5, 32'd7); hwrq(8'h01, 16'h5A5A, 32'd8); settle_hw;   // a second request while the first is due
     hwrec(1, 8'h42, 16'h1236, 8'h01, 16'hA5A5, 32'd7, "disc record: two requests (1)");
     hwrec(1, 8'h43, 16'h1237, 8'h01, 16'h5A5A, 32'd8, "disc record: two requests (2)");
+`ifdef FLOPPY
+    // the floppy's record (type 4), and a disc's right behind it
+    hw_fd = 1; hwrq(8'h01, 16'hC3A5, 32'd2880); hw_fd = 0; hwrq(8'h01, 16'h1357, 32'd9); settle_hw;
+    rtype = 4; hwrec(1, 8'h44, 16'h1238, 8'h01, 16'hC3A5, 32'd2880, "floppy record: type 4");
+    rtype = 3; hwrec(1, 8'h45, 16'h1239, 8'h01, 16'h1357, 32'd9, "a disc's record after the floppy's");
+`endif
     reset(5);
     hwarm(1, 8'd253, 16'hFFFF); out(16'hA900);
     pp0 = fl.n_pp;

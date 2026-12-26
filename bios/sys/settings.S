@@ -4,13 +4,12 @@
 #   40h  signature 'V' (56h)          41h  layout version (1)
 #   42h  flags: bit 0 NumLock on at boot, bit 1 quick boot (0.5 s logo instead of 5 s; default 0)
 #   43h  hardware: bit 0 hard disk size (0 Auto: from the card, 1 Bitstream: the bitstream's fixed size; disk.S
-#        hd_size), bit 1 CD-ROM drive off (cd.S), bits 2-7 reserved (0)
-#   44h  NE2000 / Sound Blaster: I/O / IRQ / DMA codes (reserved, needs the settings hardware)
-#   45h  cache / write combining (reserved)
+#        hd_size), bit 1 CD-ROM drive off (cd.S), bits 4-2 the boot order (boot.S boot_orders), bits 5-7 reserved (0)
+#   44h-45h  the disk in floppy drive A:, the CRC-16 of its name's first 32 bytes (floppy.S; in the flash a type 4 record)
 #   46h  CD-ROM: bit 0 a disc chosen (cd.S; the flash keeps 46h-4Ch in a type 3 record, nv.S)
 #   47h-48h  the chosen disc's name, CRC-16 (CCITT, FFFFh, of its 32-byte name in the drive's disc table)
 #   49h-4Ch  its size in 2048-byte sectors
-#   4Dh  reserved (0)
+#   4Dh  floppy: bit 0 a disk chosen
 #   4Eh/4Fh  checksum: 16-bit sum of 40h-4Dh, high byte at 4Eh (as the standard 2Eh/2Fh)
 # The CMOS keeps the block (and the clock its time) through resets, not through a power-off or a bitstream load:
 # a valid block means "still warm" and wins. Without one (no signature, bad checksum, unknown version) the newest
@@ -54,8 +53,8 @@ init_settings:
         rep stosw
         call    nv_load                 # (CF: none)
         jc      7f
-        mov     ax, ds:[NV_REC + 12]
-        mov     ds:[E_SETTINGS + 3], ax
+        mov     al, ds:[NV_REC + 12]
+        mov     ds:[E_SETTINGS + 3], al
         cmp     word ptr ds:[NV_CBEST], 0xFFFF  # the CD-ROM disc (type 3)
         je      6f
         mov     al, ds:[NV_CREC + 3]
@@ -64,7 +63,13 @@ init_settings:
         mov     ds:[E_SETTINGS + 7], eax
         mov     ax, ds:[NV_CREC + 10]
         mov     ds:[E_SETTINGS + 11], ax
-6:
+6:      cmp     word ptr ds:[NV_FBEST], 0xFFFF  # the floppy disk (type 4)
+        je      61f
+        mov     al, ds:[NV_FREC + 3]
+        mov     ds:[E_SETTINGS + 13], al
+        mov     ax, ds:[NV_FREC + 6]
+        mov     ds:[E_SETTINGS + 4], ax
+61:
         mov     si, NV_REC + 6
         call    rtc_set
         mov     al, ds:[NV_REC + 3]
@@ -117,7 +122,17 @@ clock_save:
 nv_cd_adopt:
         call    nv_present
         jc      9f
-        cmp     word ptr ds:[NV_CBEST], 0xFFFF
+        cmp     word ptr ds:[NV_FBEST], 0xFFFF  # (the floppy disk: a type 4 record)
+        je      1f
+        cmp     byte ptr ds:[NV_FREC + 12], 1
+        jne     1f
+        mov     al, ds:[NV_FREC + 3]
+        mov     ds:[E_SETTINGS + 13], al
+        mov     ax, ds:[NV_FREC + 6]
+        mov     ds:[E_SETTINGS + 4], ax
+        mov     al, ds:[E_SETTINGS + 2]
+        call    settings_store
+1:      cmp     word ptr ds:[NV_CBEST], 0xFFFF
         je      9f
         cmp     byte ptr ds:[NV_CREC + 12], 1
         jne     9f
